@@ -1,0 +1,897 @@
+//! Application shell: navigation, input pump, runner integration, keyboard dock, snapshots.
+
+use crate::audio::Audio;
+use crate::curriculum::{self, Lesson, Unit};
+use crate::drills;
+use crate::input::{Input, Source, NoteEvt};
+use crate::keyboard_view::{self, KbOpts};
+use crate::music::{self};
+use crate::progress::{Progress, ThemeMode};
+use crate::plan::PlanAct;
+use crate::runner::{Exit, RunKind, Runner};
+use crate::songs::{self, Song};
+use crate::theme::{self, caption, pal, Pill};
+use eframe::egui::{self, Align2, CornerRadius, Key, Margin, Pos2, Rect, Sense, Stroke, Ui, Vec2};
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Screen {
+    Today,
+    Course,
+    Practice,
+    Songbook,
+    Piano,
+    Toolkit,
+    Settings,
+    /// Mock exams: reached from Practice, not in the sidebar.
+    Exam,
+}
+
+pub const NAV: [(Screen, &str); 7] = [
+    (Screen::Today, "TODAY"),
+    (Screen::Course, "COURSE"),
+    (Screen::Practice, "PRACTICE"),
+    (Screen::Songbook, "SONGBOOK"),
+    (Screen::Piano, "PIANO"),
+    (Screen::Toolkit, "TOOLKIT"),
+    (Screen::Settings, "SETTINGS"),
+];
+
+pub enum Act {
+    Lesson(String),
+    Drill(String),
+    Song(String),
+    Review,
+    Sight(u8),
+    Nav(Screen),
+}
+
+pub struct Snap {
+    pub dir: PathBuf,
+    pub scenes: Vec<&'static str>,
+    pub i: usize,
+    pub frame: u32,
+    pub requested: bool,
+    pub shot: std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<egui::ColorImage>>>>,
+}
+
+pub struct App {
+    pub audio: Audio,
+    pub input: Input,
+    pub progress: Progress,
+    pub units: Vec<Unit>,
+    pub songs: Vec<Song>,
+    pub screen: Screen,
+    pub runner: Option<Box<Runner>>,
+    pub names: bool,
+    pub pc_keys: bool,
+    pub pending: Option<Act>,
+    pub applied_dark: Option<bool>,
+    pub sustain: bool,
+    pub pedal_last: bool,
+    pub piano_history: Vec<String>,
+    pub confirm_reset: bool,
+    pub tool: crate::toolkit::ToolState,
+    /// Piano screen tab: 0 PLAY, 1 RECORD, 2 COMPOSE.
+    pub piano_tab: usize,
+    pub rec: crate::takes::RecState,
+    pub comp: crate::compose_ui::CompState,
+    pub exam: crate::exam_ui::ExamState,
+    /// Keys lit on the keyboard by playback (takes, compositions).
+    pub extra_held: Vec<u8>,
+    /// Snapshot scenes: vertical scroll offset for page().
+    pub snap_scroll: Option<f32>,
+    pub snap: Option<Snap>,
+    pub applied_mode: Option<ThemeMode>,
+    // practice-time tracking
+    pub last_frame: Instant,
+    pub last_interact: Instant,
+    pub last_note: Option<Instant>,
+    pub acc_secs: f32,
+    pub last_save: Instant,
+    pub dirty: bool,
+}
+
+/// Seconds without any interaction after which a lesson stops counting as practice.
+const IDLE_RUNNER: f32 = 90.0;
+/// Piano screen only counts while notes were played within this window.
+const IDLE_PIANO: f32 = 60.0;
+
+impl App {
+    pub fn new(cc: &eframe::CreationContext<'_>, snapshot: Option<PathBuf>) -> App {
+        theme::install_fonts(&cc.egui_ctx);
+        let mut progress = Progress::load();
+        let snapshot_mode = snapshot.is_some();
+        if snapshot_mode {
+            progress = Progress::default();
+            progress.dry = true;
+            for id in ["1.1", "1.2", "1.3", "1.4", "2.1", "2.2", "2.3", "2.4", "2.5", "3.1"] {
+                progress.completed.insert(id.to_string());
+            }
+            let (y, m, d) = crate::progress::local_ymd();
+            let t = crate::progress::days_from_civil(y, m, d);
+            for i in 0..3 {
+                progress.practice_days.insert(crate::progress::ymd_string(t - i));
+            }
+            progress.best.insert("drill:treble".into(), 8);
+            crate::extras::seed_snapshot(&mut progress);
+        } else {
+            crate::extras::backfill(&mut progress);
+        }
+        let audio = Audio::new();
+        audio.set_volume(if snapshot_mode { 0.0 } else { progress.settings.volume });
+        audio.set_sampled(progress.settings.instrument_sampled);
+        audio.start_sample_loading();
+        let input = Input::new(&cc.egui_ctx);
+        let names = progress.settings.names_default;
+        let units = curriculum::all_units();
+        if !snapshot_mode {
+            let st = &progress.settings;
+            crate::agent::ensure(st.reminder, st.reminder_hour, st.reminder_min);
+            if st.reminder {
+                crate::notify::request_authorization();
+            }
+        }
+        let snap = snapshot.map(|dir| Snap {
+            dir,
+            scenes: Self::pick_scenes(vec![
+                "today", "course", "lesson_info", "lesson_staff", "lesson_quiz", "lesson_play", "lesson_rhythm", "lesson_grand", "lesson_minuet", "practice",
+                "songbook", "piano", "piano_notes", "circle", "explorer", "metronome", "glossary", "settings", "done", "light_today", "light_course", "light_lesson_info",
+                "light_lesson_staff", "light_lesson_quiz", "light_lesson_play", "light_lesson_rhythm", "light_lesson_grand", "light_practice", "light_songbook",
+                "light_piano", "light_piano_notes", "light_circle", "light_explorer", "light_metronome", "light_glossary", "light_settings", "light_done",
+                "review_run", "sight_run", "sight_result", "light_review_run", "light_sight_run", "light_sight_result",
+                "piano_take", "song_wf", "compose", "piano_take_list", "compose_lower", "light_piano_take", "light_song_wf", "light_compose", "light_piano_take_list", "light_compose_lower",
+                "exam_picker", "exam_alto", "exam_tenor", "exam_result", "exam_review", "light_exam_picker", "light_exam_alto", "light_exam_tenor", "light_exam_result", "light_exam_review", "settings_instrument", "light_settings_instrument", "practice_exams", "light_practice_exams", "triplets", "light_triplets",
+            ]),
+            i: 0,
+            frame: 0,
+            requested: false,
+            shot: Default::default(),
+        });
+        App {
+            audio,
+            input,
+            progress,
+            units,
+            songs: songs::all_songs(),
+            screen: Screen::Today,
+            runner: None,
+            names,
+            pc_keys: false,
+            pending: None,
+            applied_dark: None,
+            applied_mode: None,
+            last_frame: Instant::now(),
+            last_interact: Instant::now(),
+            last_note: None,
+            acc_secs: 0.0,
+            last_save: Instant::now(),
+            dirty: false,
+            sustain: false,
+            pedal_last: false,
+            piano_history: vec![],
+            confirm_reset: false,
+            tool: crate::toolkit::ToolState::default(),
+            piano_tab: 0,
+            rec: Default::default(),
+            comp: Default::default(),
+            exam: Default::default(),
+            extra_held: vec![],
+            snap_scroll: None,
+            snap,
+        }
+    }
+
+    /// `TONIC_SCENES=a,b,c` limits a snapshot run to those scenes.
+    fn pick_scenes(all: Vec<&'static str>) -> Vec<&'static str> {
+        match std::env::var("TONIC_SCENES") {
+            Ok(v) if !v.is_empty() => {
+                let want: Vec<&str> = v.split(',').collect();
+                all.into_iter().filter(|s| want.contains(s)).collect()
+            }
+            _ => all,
+        }
+    }
+
+    // ------------------------------------------------------------ actions
+
+    pub fn start_lesson(&mut self, id: &str) {
+        if let Some((u, l)) = curriculum::find_lesson(&self.units, id) {
+            let idx = u.lessons.iter().position(|x| x.id == l.id).unwrap_or(0) + 1;
+            let cap = format!("UNIT {:02}  ·  LESSON {}", u.number, idx);
+            self.runner = Some(Box::new(Runner::new(RunKind::Lesson, cap, u.number, l.clone())));
+        }
+    }
+
+    pub fn start_drill(&mut self, id: &str) {
+        let l: Lesson = drills::generate(id);
+        let cap = "PRACTICE  ·  10 QUESTIONS".to_string();
+        self.runner = Some(Box::new(Runner::new(RunKind::Drill(id.to_string()), cap, 0, l)));
+    }
+
+    pub fn start_song(&mut self, id: &str) {
+        if let Some(s) = self.songs.iter().find(|s| s.id == id) {
+            self.runner = Some(Box::new(Runner::for_song(s)));
+        }
+    }
+
+    pub fn plan_act(&self, a: &PlanAct) -> Option<Act> {
+        match a {
+            PlanAct::Drill(id) => Some(Act::Drill(id.clone())),
+            PlanAct::Lesson(id) => Some(Act::Lesson(id.clone())),
+            PlanAct::Song(id) => Some(Act::Song(id.clone())),
+            PlanAct::Review => Some(Act::Review),
+            PlanAct::None => Some(Act::Nav(Screen::Piano)),
+        }
+    }
+
+    fn apply(&mut self, a: Act) {
+        if self.rec.is_recording() && !matches!(a, Act::Nav(Screen::Piano)) {
+            self.rec_stop();
+        }
+        self.audio.stop();
+        match a {
+            Act::Lesson(id) => self.start_lesson(&id),
+            Act::Drill(id) => self.start_drill(&id),
+            Act::Song(id) => self.start_song(&id),
+            Act::Review => self.start_review(),
+            Act::Sight(l) => self.start_sight(l),
+            Act::Nav(s) => {
+                if self.screen == Screen::Toolkit && s != Screen::Toolkit {
+                    self.audio.metronome_stop();
+                    self.tool.metro_on = false;
+                }
+                self.screen = s;
+                self.runner = None;
+            }
+        }
+    }
+
+    pub fn next_incomplete(&self) -> Option<&Lesson> {
+        self.units.iter().flat_map(|u| u.lessons.iter()).find(|l| !self.progress.is_done(&l.id))
+    }
+
+    fn close_runner(&mut self) {
+        self.audio.stop();
+        self.audio.all_off();
+        self.runner = None;
+    }
+
+    // ------------------------------------------------------------ theme
+
+    /// Resolve SYSTEM / LIGHT / DARK to a concrete palette and apply it when it changes.
+    fn sync_theme(&mut self, ctx: &egui::Context) {
+        let mode = self.progress.settings.theme_mode;
+        if self.applied_mode != Some(mode) {
+            self.applied_mode = Some(mode);
+            ctx.set_theme(match mode {
+                ThemeMode::System => egui::ThemePreference::System,
+                ThemeMode::Light => egui::ThemePreference::Light,
+                ThemeMode::Dark => egui::ThemePreference::Dark,
+            });
+        }
+        let dark = match mode {
+            ThemeMode::Dark => true,
+            ThemeMode::Light => false,
+            ThemeMode::System => ctx.system_theme().map(|t| t == egui::Theme::Dark).unwrap_or(true),
+        };
+        if self.applied_dark != Some(dark) {
+            self.applied_dark = Some(dark);
+            theme::set_dark(dark);
+            theme::apply_style(ctx);
+        }
+    }
+
+    pub fn cycle_theme(&mut self) {
+        let s = &mut self.progress.settings;
+        s.theme_mode = s.theme_mode.next();
+        self.progress.save();
+    }
+
+    // ------------------------------------------------------------ practice time
+
+    /// Count active practice seconds. Lessons/drills/songs count while the user interacts;
+    /// the piano screen counts only while notes were played in the last minute.
+    fn track_time(&mut self, ctx: &egui::Context) {
+        let now = Instant::now();
+        let dt = now.duration_since(self.last_frame).as_secs_f32().min(2.0);
+        self.last_frame = now;
+        if self.snap.is_some() {
+            return;
+        }
+        let interacted = ctx.input(|i| !i.events.is_empty() || i.pointer.any_down());
+        if interacted {
+            self.last_interact = now;
+        }
+        let focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
+        let since = |t: Instant| now.duration_since(t).as_secs_f32();
+        let active = focused
+            && match &self.runner {
+                Some(r) => !r.finished && since(self.last_interact) < IDLE_RUNNER,
+                None if self.screen == Screen::Exam => self.exam.phase == crate::exam_ui::Phase::Paper && since(self.last_interact) < IDLE_RUNNER,
+                None => self.screen == Screen::Piano && self.last_note.map(|t| since(t) < IDLE_PIANO).unwrap_or(false),
+            };
+        if active {
+            self.acc_secs += dt;
+            let whole = self.acc_secs.floor();
+            if whole >= 1.0 {
+                self.acc_secs -= whole;
+                self.progress.add_active_secs(whole as u32);
+                self.dirty = true;
+            }
+            // keep frames coming once a second even without input
+            ctx.request_repaint_after(Duration::from_secs(1));
+        } else if self.runner.is_some() || self.screen == Screen::Piano || self.screen == Screen::Exam {
+            ctx.request_repaint_after(Duration::from_secs(1));
+        }
+        if self.dirty && now.duration_since(self.last_save).as_secs() >= 30 {
+            self.flush();
+        }
+    }
+
+    pub fn flush(&mut self) {
+        if self.dirty {
+            self.progress.save();
+            self.dirty = false;
+        }
+        self.last_save = Instant::now();
+    }
+
+    // ------------------------------------------------------------ input
+
+    fn pump(&mut self, ctx: &egui::Context) {
+        // do not leave buttons focused so Space / Enter stay ours
+        if !ctx.egui_wants_keyboard_input() {
+            if let Some(id) = ctx.memory(|m| m.focused()) {
+                ctx.memory_mut(|m| m.surrender_focus(id));
+            }
+        }
+        self.input.poll_keys(ctx);
+        let events: Vec<NoteEvt> = self.input.drain();
+        for e in &events {
+            if e.is_tap() {
+                continue;
+            }
+            let sound = e.src != Source::Midi || self.progress.settings.midi_sound;
+            if e.down {
+                self.last_note = Some(Instant::now());
+                if sound {
+                    self.audio.note_on(e.midi, e.vel.clamp(0.1, 1.0));
+                }
+                if self.screen == Screen::Piano && self.runner.is_none() && self.piano_tab == 2 && !ctx.egui_wants_keyboard_input() {
+                    self.comp.key_note(e.midi);
+                }
+                if self.screen == Screen::Piano && self.runner.is_none() {
+                    self.piano_history.push(music::midi_name(e.midi as i32, false));
+                    if self.piano_history.len() > 14 {
+                        self.piano_history.remove(0);
+                    }
+                }
+            } else {
+                self.audio.note_off(e.midi);
+            }
+            if self.rec.is_recording() {
+                self.rec.note(e.midi, e.down, e.vel, e.at);
+            }
+        }
+        if let Some(r) = &mut self.runner {
+            r.on_events(&events, &self.audio);
+        } else if self.screen == Screen::Exam {
+            self.exam.on_events(&events, &self.audio);
+        }
+        // sustain pedal from MIDI
+        let pedal = self.input.sustain_pedal.lock().map(|p| *p).unwrap_or(false);
+        if pedal != self.pedal_last {
+            self.pedal_last = pedal;
+            self.audio.set_sustain(pedal || self.sustain);
+        }
+        self.rec.sustain(pedal || self.sustain);
+    }
+
+    fn runner_keys(&mut self, ctx: &egui::Context) {
+        if ctx.egui_wants_keyboard_input() {
+            return;
+        }
+        let (enter, digits) = ctx.input(|i| {
+            let mut d = None;
+            for (n, k) in [Key::Num1, Key::Num2, Key::Num3, Key::Num4].iter().enumerate() {
+                if i.key_pressed(*k) {
+                    d = Some(n);
+                }
+            }
+            (i.key_pressed(Key::Enter), d)
+        });
+        if let Some(r) = &mut self.runner {
+            if let Some(n) = digits {
+                r.press_option(n, &self.audio);
+            }
+            if enter && !r.finished && r.can_continue() {
+                r.next(&self.audio);
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ dock
+
+    /// Toolbar + keyboard. Used by the lesson runner and the piano screen.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dock(&mut self, ui: &mut Ui, id: &str, lo: u8, hi: u8, show: &[(u8, String)], hints: &[u8], height: f32, flats: bool, toolbar: bool) {
+        self.dock_ex(ui, id, lo, hi, show, hints, height, flats, toolbar, None);
+    }
+
+    /// Like `dock`, with an optional view drawn directly above the keyboard (same width).
+    #[allow(clippy::too_many_arguments)]
+    pub fn dock_ex(&mut self, ui: &mut Ui, id: &str, lo: u8, hi: u8, show: &[(u8, String)], hints: &[u8], height: f32, flats: bool, toolbar: bool, mut above: Option<&mut dyn FnMut(&mut Ui)>) {
+        let p = pal();
+        if toolbar {
+            ui.horizontal(|ui| {
+                ui.add_space(24.0);
+                ui.spacing_mut().item_spacing.x = 8.0;
+                if Pill::new("NAMES").small().selected(self.names).show(ui).clicked() {
+                    self.names = !self.names;
+                }
+                if Pill::new("PC KEYS").small().selected(self.pc_keys).show(ui).clicked() {
+                    self.pc_keys = !self.pc_keys;
+                }
+                if Pill::new("OCT −").small().show(ui).clicked() {
+                    self.input.shift_octave(-1);
+                }
+                if Pill::new("OCT +").small().show(ui).clicked() {
+                    self.input.shift_octave(1);
+                }
+                ui.label(caption(&format!("A KEY = {}", music::midi_name(self.input.pc_base, false))));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.add_space(24.0);
+                    let status = self.input.midi_status();
+                    let connected = status != "NO MIDI";
+                    ui.label(caption(&status));
+                    let (r, _) = ui.allocate_exact_size(Vec2::new(10.0, 14.0), Sense::hover());
+                    if connected {
+                        ui.painter().circle_filled(r.center(), 3.5, p.accent);
+                    } else {
+                        ui.painter().circle_stroke(r.center(), 3.0, Stroke::new(1.0, p.muted));
+                    }
+                });
+            });
+            ui.add_space(6.0);
+        }
+        let mut evs = Vec::new();
+        ui.horizontal(|ui| {
+            ui.add_space(24.0);
+            ui.vertical(|ui| {
+                ui.set_width(ui.available_width() - 24.0);
+                if let Some(f) = above.as_mut() {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    f(ui);
+                }
+                let input = &self.input;
+                let extra = &self.extra_held;
+                let held = |m: u8| input.is_held(m) || extra.contains(&m);
+                let o = KbOpts {
+                    id,
+                    lo,
+                    hi,
+                    names: self.names,
+                    pc_keys: self.pc_keys,
+                    pc_base: input.pc_base,
+                    show,
+                    hints,
+                    held: &held,
+                    height,
+                    prefer_flats: flats,
+                };
+                evs = keyboard_view::show(ui, &o);
+            });
+        });
+        for e in evs {
+            self.input.push(e.midi, e.down, 0.72, Source::Mouse);
+            ui.ctx().request_repaint();
+        }
+    }
+
+    // ------------------------------------------------------------ layout
+
+    fn sidebar(&mut self, ui: &mut Ui) {
+        let p = pal();
+        egui::Panel::left("nav")
+            .exact_size(212.0)
+            .resizable(false)
+            .frame(egui::Frame::new().fill(p.bg).stroke(Stroke::new(1.0, p.line)).inner_margin(Margin::symmetric(20, 24)))
+            .show(ui, |ui| {
+                // wordmark
+                let cell = 4.0;
+                let (r, _) = ui.allocate_exact_size(Vec2::new(theme::dot_width("TONIC", cell) + 16.0, theme::dot_height(cell)), Sense::hover());
+                theme::dot_text(ui.painter(), r.min, "TONIC", cell, p.text, None);
+                ui.painter().circle_filled(Pos2::new(r.min.x + theme::dot_width("TONIC", cell) + 9.0, r.min.y + 3.0), 3.2, p.accent);
+                ui.add_space(30.0);
+                for (s, name) in NAV {
+                    let active = self.screen == s || (s == Screen::Practice && self.screen == Screen::Exam);
+                    let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 40.0), Sense::click());
+                    if resp.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        ui.painter().rect_filled(rect, CornerRadius::same(10), p.surface);
+                    }
+                    let c = Pos2::new(rect.left() + 14.0, rect.center().y);
+                    if active {
+                        ui.painter().circle_filled(c, 3.5, p.accent);
+                    } else {
+                        ui.painter().circle_stroke(c, 3.0, Stroke::new(1.0, p.line));
+                    }
+                    theme::paint_label(ui.painter(), Pos2::new(rect.left() + 30.0, rect.center().y), Align2::LEFT_CENTER, name, 12.0, if active { p.text } else { p.muted });
+                    if resp.clicked() {
+                        self.pending = Some(Act::Nav(s));
+                    }
+                }
+                let mut cycle = false;
+                ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+                    let mode = self.progress.settings.theme_mode;
+                    let tip = "Appearance: click to cycle SYSTEM, LIGHT, DARK";
+                    if Pill::new(&format!("◐  {}", mode.label())).small().show(ui).on_hover_text(tip).clicked() {
+                        cycle = true;
+                    }
+                    ui.add_space(4.0);
+                    let status = self.input.midi_status();
+                    ui.label(caption(&status));
+                    let streak = self.progress.streak();
+                    ui.label(caption(&format!("{} DAY STREAK", streak)));
+                });
+                if cycle {
+                    self.cycle_theme();
+                }
+            });
+    }
+
+    fn runner_view(&mut self, ui: &mut Ui) {
+        let p = pal();
+        let Some(mut r) = self.runner.take() else { return };
+        let ctx = ui.ctx().clone();
+        let mut close = false;
+        let mut exit = Exit::None;
+
+        if r.finished {
+            if !r.recorded {
+                r.recorded = true;
+                match &r.kind {
+                    RunKind::Lesson => {
+                        let id = r.lesson.id.clone();
+                        self.progress.complete(&id);
+                    }
+                    RunKind::Drill(id) => {
+                        let key = format!("drill:{}", id);
+                        self.progress.record_best(&key, r.correct_count());
+                    }
+                    RunKind::Song(_) | RunKind::Review | RunKind::Sight(_) => self.progress.mark_today(),
+                }
+                crate::extras::on_run_finished(&mut self.progress, &r);
+            }
+            let best = if let RunKind::Drill(id) = &r.kind { self.progress.best.get(&format!("drill:{}", id)).copied() } else { None };
+            egui::CentralPanel::default().frame(egui::Frame::new().fill(p.bg)).show(ui, |ui| {
+                exit = r.done_screen(ui, best);
+            });
+        } else {
+            // dock first (bottom-most), then footer, header
+            let (lo, hi) = r.dock_range();
+            let (show, hints) = r.dock_marks(lo, hi);
+            let flats = r.prefer_flats();
+            let wf = r.wf_frame(&self.audio, &ctx, lo, hi, 150.0);
+            let mut wf_click: Option<usize> = None;
+            egui::Panel::bottom("dock")
+                .resizable(false)
+                .frame(egui::Frame::new().fill(p.surface).stroke(Stroke::new(1.0, p.line)).inner_margin(Margin { left: 0, right: 0, top: 10, bottom: 14 }))
+                .show(ui, |ui| match &wf {
+                    Some(d) => {
+                        let mut hook = |ui: &mut Ui| {
+                            wf_click = crate::waterfall::show(ui, d);
+                        };
+                        self.dock_ex(ui, "dock", lo, hi, &show, &hints, 110.0, flats, false, Some(&mut hook));
+                    }
+                    None => self.dock(ui, "dock", lo, hi, &show, &hints, 132.0, flats, true),
+                });
+            if let Some(b) = wf_click {
+                r.pick_bar(b, &self.audio);
+            }
+            let (mut back, mut cont, mut skip) = (false, false, false);
+            egui::Panel::bottom("footer").resizable(false).frame(egui::Frame::new().fill(p.bg)).show(ui, |ui| {
+                let (b, c, s) = r.footer(ui);
+                back = b;
+                cont = c;
+                skip = s;
+            });
+            egui::Panel::top("rhead").resizable(false).frame(egui::Frame::new().fill(p.bg)).show(ui, |ui| {
+                close = r.header(ui);
+            });
+            egui::CentralPanel::default().frame(egui::Frame::new().fill(p.bg)).show(ui, |ui| {
+                r.body(ui, &self.audio, self.names);
+            });
+            if back {
+                r.back(&self.audio);
+            }
+            if cont {
+                r.next(&self.audio);
+            }
+            if skip {
+                r.skip(&self.audio);
+            }
+        }
+        let _ = ctx;
+        let sight_req = r.sight_req.take();
+        self.runner = Some(r);
+        if let Some(l) = sight_req {
+            self.audio.stop();
+            self.start_sight(l);
+        }
+        if close {
+            self.close_runner();
+        }
+        match exit {
+            Exit::Close => {
+                self.close_runner();
+            }
+            Exit::Next => {
+                let id = self.runner.as_ref().map(|r| r.lesson.id.clone()).unwrap_or_default();
+                let next = curriculum::next_lesson(&self.units, &id).map(|l| l.id.clone());
+                self.close_runner();
+                match next {
+                    Some(n) => self.start_lesson(&n),
+                    None => self.screen = Screen::Course,
+                }
+            }
+            Exit::Again => {
+                let kind = self.runner.as_ref().map(|r| r.kind.clone());
+                self.close_runner();
+                match kind {
+                    Some(RunKind::Drill(id)) => self.start_drill(&id),
+                    Some(RunKind::Song(id)) => self.start_song(&id),
+                    Some(RunKind::Review) => self.start_review(),
+                    Some(RunKind::Sight(l)) => self.start_sight(l),
+                    _ => {}
+                }
+            }
+            Exit::None => {}
+        }
+    }
+
+    // ------------------------------------------------------------ snapshots
+
+    fn snapshot_step(&mut self, ctx: &egui::Context) {
+        let Some(sn) = &mut self.snap else { return };
+        sn.frame += 1;
+        ctx.request_repaint();
+        let scene = sn.scenes.get(sn.i).copied();
+        let Some(scene) = scene else {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        };
+        if sn.frame == 1 {
+            self.setup_scene(scene);
+        }
+        let sn = self.snap.as_mut().unwrap();
+        if sn.frame == 10 && !sn.requested {
+            sn.requested = true;
+            let slot = sn.shot.clone();
+            ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::ScreenshotCallback::new(move |img| {
+                if let Ok(mut g) = slot.lock() {
+                    *g = Some(img);
+                }
+            })));
+        }
+        let shot = sn.shot.lock().ok().and_then(|mut g| g.take());
+        if let Some(img) = shot.as_ref() {
+            let sn = self.snap.as_mut().unwrap();
+            let mut bytes = Vec::with_capacity(img.pixels.len() * 4);
+            for c in &img.pixels {
+                bytes.extend_from_slice(&[c.r(), c.g(), c.b(), c.a()]);
+            }
+            let _ = std::fs::create_dir_all(&sn.dir);
+            let path = sn.dir.join(format!("{:02}_{}.png", sn.i, scene));
+            let _ = image::save_buffer(&path, &bytes, img.size[0] as u32, img.size[1] as u32, image::ColorType::Rgba8);
+            println!("saved {}", path.display());
+            sn.i += 1;
+            sn.frame = 0;
+            sn.requested = false;
+        }
+    }
+
+    fn setup_scene(&mut self, scene: &str) {
+        self.runner = None;
+        self.audio.stop();
+        self.input.clear_held();
+        self.snap_scroll = None;
+        let light = scene.starts_with("light_");
+        self.progress.settings.theme_mode = if light { ThemeMode::Light } else { ThemeMode::Dark };
+        let scene = scene.trim_start_matches("light_");
+        self.piano_history.clear();
+        let goto = |app: &mut App, id: &str, step: usize| {
+            app.start_lesson(id);
+            if let Some(r) = &mut app.runner {
+                r.goto(step);
+            }
+        };
+        match scene {
+            "today" => self.screen = Screen::Today,
+            "course" => self.screen = Screen::Course,
+            "lesson_info" => goto(self, "1.1", 2),
+            "lesson_staff" => goto(self, "3.1", 1),
+            "lesson_quiz" => goto(self, "3.2", 2),
+            "lesson_play" => goto(self, "4.1", 4),
+            "lesson_rhythm" => goto(self, "2.2", 3),
+            "lesson_grand" => goto(self, "4.5", 3),
+            "lesson_minuet" => goto(self, "6.7", 0),
+            "practice" => self.screen = Screen::Practice,
+            "songbook" => self.screen = Screen::Songbook,
+            "piano" => self.screen = Screen::Piano,
+            "piano_notes" => {
+                self.screen = Screen::Piano;
+                for m in [60u8, 64, 67] {
+                    self.input.push(m, true, 0.7, Source::Mouse);
+                }
+            }
+            "circle" => {
+                self.screen = Screen::Toolkit;
+                self.tool.tab = 0;
+                self.tool.circle_sel = 2;
+            }
+            "explorer" => {
+                self.screen = Screen::Toolkit;
+                self.tool.tab = 1;
+            }
+            "metronome" => {
+                self.screen = Screen::Toolkit;
+                self.tool.tab = 2;
+            }
+            "glossary" => {
+                self.screen = Screen::Toolkit;
+                self.tool.tab = 3;
+            }
+            "settings" => self.screen = Screen::Settings,
+            "review_run" => self.start_review(),
+            "sight_run" => self.start_sight(5),
+            "sight_result" => {
+                self.start_sight(5);
+                if let Some(mut r) = self.runner.take() {
+                    crate::extras::demo_play(&mut r, &self.audio);
+                    self.runner = Some(r);
+                }
+            }
+            "piano_take" => {
+                self.screen = Screen::Piano;
+                self.piano_tab = 1;
+                self.rec = Default::default();
+                self.rec.load_demo();
+            }
+            "song_wf" => {
+                self.screen = Screen::Songbook;
+                self.start_song("ode");
+                if let Some(r) = &mut self.runner {
+                    r.snapshot_song((2, 3), 11);
+                }
+            }
+            "piano_take_list" => {
+                self.screen = Screen::Piano;
+                self.piano_tab = 1;
+                self.rec = Default::default();
+                self.rec.load_demo();
+                self.snap_scroll = Some(600.0);
+            }
+            "compose_lower" => {
+                self.screen = Screen::Piano;
+                self.piano_tab = 2;
+                self.comp = crate::compose_ui::CompState::demo();
+                self.snap_scroll = Some(700.0);
+            }
+            "compose" => {
+                self.screen = Screen::Piano;
+                self.piano_tab = 2;
+                self.comp = crate::compose_ui::CompState::demo();
+            }
+            "settings_instrument" => self.screen = Screen::Settings,
+            "practice_exams" => {
+                self.screen = Screen::Practice;
+                self.snap_scroll = Some(0.0);
+            }
+            "exam_picker" => {
+                self.screen = Screen::Exam;
+                let mut pr = std::mem::take(&mut self.progress);
+                self.exam.demo_picker(&mut pr);
+                self.progress = pr;
+            }
+            "exam_alto" => {
+                self.screen = Screen::Exam;
+                self.exam.demo_clef(3, crate::score::Clef::Alto);
+            }
+            "exam_tenor" => {
+                self.screen = Screen::Exam;
+                self.exam.demo_clef(5, crate::score::Clef::Tenor);
+            }
+            "exam_result" | "exam_review" => {
+                self.screen = Screen::Exam;
+                let mut pr = std::mem::take(&mut self.progress);
+                self.exam.demo_result(&mut pr, &self.audio);
+                pr.dry = true;
+                self.progress = pr;
+                if scene == "exam_review" {
+                    self.snap_scroll = Some(560.0);
+                }
+            }
+            "triplets" => goto(self, "13.3", 0),
+            "done" => {
+                self.start_lesson("1.1");
+                if let Some(r) = &mut self.runner {
+                    r.finished = true;
+                    r.recorded = true;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+impl eframe::App for App {
+    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        if self.snap.is_some() {
+            self.snapshot_step(&ctx);
+        }
+        self.sync_theme(&ctx);
+        self.pump(&ctx);
+        self.track_time(&ctx);
+        self.runner_keys(&ctx);
+        ctx.data_mut(|d| match self.snap_scroll {
+            Some(o) => {
+                d.insert_temp(egui::Id::NULL.with("snap_scroll"), o);
+            }
+            None => d.remove::<f32>(egui::Id::NULL.with("snap_scroll")),
+        });
+        self.extra_held = if self.screen == Screen::Piano && self.runner.is_none() {
+            match self.piano_tab {
+                1 => self.rec.playing_notes(&self.audio),
+                2 => self.comp.active_notes(&self.audio),
+                _ => vec![],
+            }
+        } else {
+            vec![]
+        };
+        if self.audio.seq_active() || self.tool.metro_on || self.rec.is_recording() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(16));
+        }
+        if self.runner.is_some() {
+            self.runner_view(ui);
+        } else if self.screen == Screen::Exam && self.exam.phase != crate::exam_ui::Phase::Picker {
+            self.exam_view(ui);
+        } else {
+            self.sidebar(ui);
+            let p = pal();
+            let screen = self.screen;
+            if screen == Screen::Piano {
+                self.screen_piano(ui);
+            } else {
+                egui::CentralPanel::default().frame(egui::Frame::new().fill(p.bg)).show(ui, |ui| match screen {
+                    Screen::Today => self.screen_today(ui),
+                    Screen::Course => self.screen_course(ui),
+                    Screen::Practice => self.screen_practice(ui),
+                    Screen::Songbook => self.screen_songbook(ui),
+                    Screen::Toolkit => self.screen_toolkit(ui),
+                    Screen::Settings => self.screen_settings(ui),
+                    Screen::Exam => self.screen_exam(ui),
+                    Screen::Piano => {}
+                });
+            }
+        }
+        if let Some(a) = self.pending.take() {
+            self.apply(a);
+        }
+        let _ = Instant::now;
+        let _ = Rect::NOTHING;
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.dirty = true;
+        self.flush();
+    }
+
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        let c = pal().bg;
+        [c.r() as f32 / 255.0, c.g() as f32 / 255.0, c.b() as f32 / 255.0, 1.0]
+    }
+}

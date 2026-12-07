@@ -1,0 +1,1115 @@
+//! Draws a `Score` with the egui painter.
+
+use crate::music::{key_sig_map, SpelledNote, FLAT_ORDER, SHARP_ORDER};
+use crate::score::{Clef, Event, Score};
+use crate::theme::{self, pal};
+use eframe::egui::{self, epaint::CubicBezierShape, Align2, Color32, CornerRadius, FontFamily, FontId, Painter, Pos2, Rect, Sense, Shape, Stroke, Vec2};
+use std::collections::HashMap;
+
+pub struct StaffOpts<'a> {
+    pub id: &'a str,
+    /// distance between staff lines in points
+    pub ls: f32,
+    pub highlight: Option<usize>,
+    /// per-onset result colours (Some(true) = hit, Some(false) = miss)
+    pub results: &'a [Option<bool>],
+    pub labels: bool,
+    /// Shade this beat span (A-B loop).
+    pub loop_span: Option<(f32, f32)>,
+    /// Report clicks (beat of the nearest note, staff and diatonic step under the pointer).
+    pub pick: bool,
+    /// Editing mode: no final double bar, room after the last note, steady staff height.
+    pub open_end: bool,
+    pub ghost: Option<Ghost>,
+    /// Scroll so this beat is in view whenever it changes (editing).
+    pub scroll_to: Option<f32>,
+    /// Draw bar-lines but not the time signature ("which time signature?" questions).
+    pub hide_time: bool,
+}
+
+/// A translucent note that follows the pointer where the next note would go (composer).
+#[derive(Clone)]
+pub struct Ghost {
+    /// Beat at which the next note on each staff would start.
+    pub ends: Vec<f32>,
+    pub beats: f32,
+    pub rest: bool,
+    /// Accidental override (None = follow the key signature).
+    pub acc: Option<i8>,
+}
+
+/// What a click on the staff means.
+#[derive(Clone, Copy, Debug)]
+pub struct StaffPick {
+    pub beat: f32,
+    pub staff: usize,
+    /// Diatonic step (C4 = 28).
+    pub dia: i32,
+}
+
+impl<'a> StaffOpts<'a> {
+    pub fn new(id: &'a str) -> Self {
+        StaffOpts { id, ls: 11.0, highlight: None, results: &[], labels: false, loop_span: None, pick: false, open_end: false, ghost: None, scroll_to: None, hide_time: false }
+    }
+    pub fn loop_span(mut self, s: Option<(f32, f32)>) -> Self {
+        self.loop_span = s;
+        self
+    }
+    pub fn pick(mut self, p: bool) -> Self {
+        self.pick = p;
+        self
+    }
+    pub fn open_end(mut self, o: bool) -> Self {
+        self.open_end = o;
+        self
+    }
+    pub fn scroll_to(mut self, b: Option<f32>) -> Self {
+        self.scroll_to = b;
+        self
+    }
+    pub fn ghost(mut self, g: Option<Ghost>) -> Self {
+        self.ghost = g;
+        self
+    }
+    pub fn hide_time(mut self, h: bool) -> Self {
+        self.hide_time = h;
+        self
+    }
+    pub fn ls(mut self, ls: f32) -> Self {
+        self.ls = ls;
+        self
+    }
+    pub fn highlight(mut self, h: Option<usize>) -> Self {
+        self.highlight = h;
+        self
+    }
+    pub fn results(mut self, r: &'a [Option<bool>]) -> Self {
+        self.results = r;
+        self
+    }
+    pub fn labels(mut self, l: bool) -> Self {
+        self.labels = l;
+        self
+    }
+}
+
+const TREBLE_SIZE: f32 = 7.4; // in line spaces
+const TREBLE_DY: f32 = 0.0;
+const BASS_SIZE: f32 = 4.6;
+const BASS_DY: f32 = 0.0;
+/// Diatonic step (C4 = 28) of the bottom staff line. Alto: F3, middle line C4. Tenor: D3, fourth line C4.
+pub const ALTO_BOTTOM_DIA: i32 = 24;
+pub const TENOR_BOTTOM_DIA: i32 = 22;
+
+/// Diatonic step of the bottom line of a clef's staff.
+pub fn clef_bottom_dia(c: Clef) -> i32 {
+    Geom { clef: c, top_y: 0.0, ls: 1.0 }.bottom_dia()
+}
+
+/// Vertical position of a note (diatonic step) on a staff whose top line is at `top_y`.
+pub fn note_y(clef: Clef, top_y: f32, ls: f32, dia: i32) -> f32 {
+    Geom { clef, top_y, ls }.dia_y(dia)
+}
+
+/// Where the C clef sign is centred (the line that is middle C), measured from the top line in spaces.
+pub fn c_clef_line(clef: Clef) -> Option<f32> {
+    match clef {
+        Clef::Alto => Some(2.0),
+        Clef::Tenor => Some(1.0),
+        _ => None,
+    }
+}
+
+struct Geom {
+    clef: Clef,
+    top_y: f32,
+    ls: f32,
+}
+
+impl Geom {
+    fn bottom_y(&self) -> f32 {
+        if self.clef == Clef::Rhythm {
+            self.top_y
+        } else {
+            self.top_y + 4.0 * self.ls
+        }
+    }
+    fn mid_y(&self) -> f32 {
+        if self.clef == Clef::Rhythm {
+            self.top_y
+        } else {
+            self.top_y + 2.0 * self.ls
+        }
+    }
+    fn bottom_dia(&self) -> i32 {
+        match self.clef {
+            Clef::Treble => 30,
+            Clef::Bass => 18,
+            Clef::Alto => ALTO_BOTTOM_DIA,
+            Clef::Tenor => TENOR_BOTTOM_DIA,
+            Clef::Rhythm => 34,
+        }
+    }
+    fn dia_y(&self, dia: i32) -> f32 {
+        if self.clef == Clef::Rhythm {
+            return self.top_y;
+        }
+        self.bottom_y() - (dia - self.bottom_dia()) as f32 * self.ls / 2.0
+    }
+}
+
+struct Lay {
+    ls: f32,
+    x0: f32,
+    ppb: f32,
+    pad: f32,
+    bars: Vec<f32>,
+    total: f32,
+    /// Editing layout: positions never use the final-barline special case.
+    open: bool,
+    right_end: f32,
+}
+
+impl Lay {
+    fn k(&self, t: f32) -> usize {
+        self.bars.iter().filter(|&&b| b <= t + 0.001).count()
+    }
+    fn x(&self, t: f32) -> f32 {
+        let kk = if !self.open && (t - self.total).abs() < 0.001 { self.bars.len() + 1 } else { self.k(t) };
+        self.x0 + t * self.ppb + kk as f32 * self.pad
+    }
+    fn bar_x(&self, t: f32) -> f32 {
+        let kk = if !self.open && (t - self.total).abs() < 0.001 { self.bars.len() + 1 } else { self.k(t) };
+        self.x0 + t * self.ppb + kk as f32 * self.pad - 1.15 * self.ls
+    }
+}
+
+fn is_dotted(b: f32) -> bool {
+    [0.375f32, 0.75, 1.5, 3.0, 6.0].iter().any(|d| (d - b).abs() < 0.01)
+}
+
+/// Is this duration a triplet value (1/6, 1/3, 2/3, 4/3 or 8/3 of a beat)?
+pub fn is_triplet(b: f32) -> bool {
+    let n = (b * 12.0).round();
+    (b * 12.0 - n).abs() < 0.05 && matches!(n as i32, 2 | 4 | 8 | 16 | 32)
+}
+
+/// The note value as written: a triplet eighth (1/3 beat) is drawn as an eighth.
+fn written(b: f32) -> f32 {
+    if is_triplet(b) {
+        b * 1.5
+    } else {
+        b
+    }
+}
+
+pub fn flags_for(b: f32) -> usize {
+    let b = written(b);
+    if b >= 1.0 {
+        0
+    } else if b >= 0.49 {
+        1
+    } else {
+        2
+    }
+}
+
+fn stem_up(geom: &Geom, e: &Event) -> bool {
+    if geom.clef == Clef::Rhythm {
+        return true;
+    }
+    let mid_dia = geom.bottom_dia() + 4;
+    let avg: f32 = e.notes.iter().map(|n| n.diatonic() as f32).sum::<f32>() / e.notes.len().max(1) as f32;
+    avg < mid_dia as f32
+}
+
+fn pitch_extent(geom: &Geom, staff_events: &[Event]) -> (i32, i32) {
+    let top_dia = geom.bottom_dia() + 8;
+    let mut hi = top_dia;
+    let mut lo = geom.bottom_dia();
+    for e in staff_events {
+        if e.notes.is_empty() || geom.clef == Clef::Rhythm {
+            continue;
+        }
+        let up = stem_up(geom, e);
+        let mx = e.notes.iter().map(|n| n.diatonic()).max().unwrap();
+        let mn = e.notes.iter().map(|n| n.diatonic()).min().unwrap();
+        hi = hi.max(mx);
+        lo = lo.min(mn);
+        if e.beats < 4.0 {
+            let room = if is_triplet(e.beats) { 9 } else { 7 };
+            if up {
+                hi = hi.max(mx + room);
+            } else {
+                lo = lo.min(mn - room);
+            }
+        }
+    }
+    (lo, hi)
+}
+
+pub fn score_height(score: &Score, ls: f32, labels: bool) -> f32 {
+    let (_, h) = stack(score, ls, labels, false, 0.0);
+    h
+}
+
+/// Returns staff geometries and total height.
+fn stack(score: &Score, ls: f32, labels: bool, roomy: bool, top: f32) -> (Vec<Geom>, f32) {
+    let mut geoms = Vec::new();
+    let mut y = top;
+    let n = score.staves.len();
+    let mut prev_below = 0.0;
+    for (i, st) in score.staves.iter().enumerate() {
+        let mut g = Geom { clef: st.clef, top_y: 0.0, ls };
+        let (above, below) = if st.clef == Clef::Rhythm {
+            (3.0, 3.0)
+        } else {
+            let (mut lo, mut hi) = pitch_extent(&g, &st.events);
+            if roomy {
+                lo = lo.min(g.bottom_dia() - 5);
+                hi = hi.max(g.bottom_dia() + 13);
+            }
+            let above = ((hi - (g.bottom_dia() + 8)) as f32 / 2.0 + 1.3).max(1.8);
+            let below = (((g.bottom_dia() - lo) as f32 / 2.0) + 1.3).max(1.8);
+            (above, below)
+        };
+        let trip = st.events.iter().any(|e| is_triplet(e.beats));
+        let (above, below) = if trip { (above + 2.2, below + 2.2) } else { (above, below) };
+        let below = if labels { below + 1.6 } else { below };
+        let gap = if i == 0 { above } else { (prev_below + above).max(4.5) };
+        y += gap * ls;
+        g.top_y = y;
+        y += if st.clef == Clef::Rhythm { 0.0 } else { 4.0 * ls };
+        prev_below = below;
+        geoms.push(g);
+    }
+    y += prev_below * ls;
+    let _ = n;
+    (geoms, y - top)
+}
+
+/// Draws the score. With `pick` set, returns what a click landed on.
+pub fn show(ui: &mut egui::Ui, score: &Score, o: &StaffOpts) -> Option<StaffPick> {
+    let ls = o.ls;
+    let p = pal();
+    let onsets = score.onsets();
+    let total = score.total_beats();
+    let mut bars = score.barlines();
+    if o.open_end && score.time.is_some() && total > 0.001 {
+        let bl = score.bar_len();
+        if ((total / bl) - (total / bl).round()).abs() * bl < 0.001 {
+            bars.push(total);
+        }
+    }
+    // header width
+    let rhythm_only = score.staves.iter().all(|s| s.clef == Clef::Rhythm);
+    let nacc = score.key.unsigned_abs() as usize;
+    let mut x = 0.8 * ls;
+    if !rhythm_only {
+        x += 3.4 * ls;
+    }
+    if nacc > 0 && !rhythm_only {
+        x += nacc as f32 * 1.05 * ls + 0.6 * ls;
+    }
+    if score.time.is_some() && !o.hide_time {
+        x += 2.8 * ls;
+    }
+    let x0 = x + 1.6 * ls;
+    let ppb = 4.0 * ls;
+    let mut lay = Lay { ls, x0, ppb, pad: 2.0 * ls, bars, total, open: o.open_end, right_end: 0.0 };
+    let end_beat = o.ghost.as_ref().map(|g| g.ends.iter().copied().fold(total, f32::max)).unwrap_or(total);
+    let width = if o.open_end { lay.x(end_beat) + 6.0 * ls } else { lay.x(total) + 0.6 * ls };
+    let (geoms, height) = stack(score, ls, o.labels, o.open_end, 0.0);
+    let avail = ui.available_width();
+    lay.right_end = width.max(avail) - 0.3 * ls;
+
+    // auto scroll
+    let id = ui.id().with(("staff", o.id));
+    let last: Option<usize> = ui.data(|d| d.get_temp(id)).unwrap_or(None);
+    let mut sa = egui::ScrollArea::horizontal()
+        .id_salt(("staffscroll", o.id))
+        .auto_shrink([false, true])
+        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden);
+    if o.highlight != last {
+        ui.data_mut(|d| d.insert_temp(id, o.highlight));
+        if let Some(h) = o.highlight {
+            if let Some(on) = onsets.get(h) {
+                let hx = lay.x(on.start);
+                sa = sa.horizontal_scroll_offset((hx - avail * 0.35).max(0.0));
+            }
+        } else {
+            sa = sa.horizontal_scroll_offset(0.0);
+        }
+    }
+    if let (Some(b), None) = (o.scroll_to, o.highlight) {
+        let sid = ui.scope_id().with(("staffscroll_to", o.id));
+        let last: Option<u32> = ui.data(|d| d.get_temp(sid));
+        if last != Some(b.to_bits()) {
+            ui.data_mut(|d| d.insert_temp(sid, b.to_bits()));
+            let tx = lay.x(b);
+            sa = sa.horizontal_scroll_offset(if tx > avail - 6.0 * ls { tx - avail * 0.75 } else { 0.0 });
+        }
+    }
+    let out = sa.show(ui, |ui| {
+        let w = width.max(avail);
+        let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, height), if o.pick { Sense::click() } else { Sense::hover() });
+        let painter = ui.painter_at(rect);
+        let sticky = (ui.clip_rect().left() - rect.min.x).max(0.0);
+        draw(&painter, rect.min, score, o, &lay, &geoms, &onsets, height, sticky);
+        // staff and diatonic step under the pointer
+        let under = |pos: Pos2| -> Option<(usize, i32)> {
+            let y = pos.y - rect.min.y;
+            let (si, g) = geoms.iter().enumerate().min_by(|a, b| (a.1.mid_y() - y).abs().partial_cmp(&(b.1.mid_y() - y).abs()).unwrap())?;
+            if g.clef == Clef::Rhythm {
+                return None;
+            }
+            let dia = g.bottom_dia() + ((g.bottom_y() - y) / (ls / 2.0)).round() as i32;
+            Some((si, dia.clamp(g.bottom_dia() - 8, g.bottom_dia() + 16)))
+        };
+        let hover = if o.ghost.is_some() { resp.hover_pos().and_then(|p| under(p).map(|u| (p, u))) } else { None };
+        if let (Some(gh), Some((_, (si, dia)))) = (&o.ghost, hover) {
+            draw_ghost(&painter, rect.min, score, gh, &lay, &geoms[si], si, dia);
+        }
+        if o.pick && resp.clicked() {
+            if let Some(pos) = resp.interact_pointer_pos() {
+                let x = pos.x - rect.min.x;
+                let beat = onsets.iter().min_by(|a, b| (lay.x(a.start) - x).abs().partial_cmp(&(lay.x(b.start) - x).abs()).unwrap()).map(|n| n.start).unwrap_or(0.0);
+                if let Some((staff, dia)) = under(pos) {
+                    return Some(StaffPick { beat, staff, dia });
+                }
+            }
+        }
+        None
+    });
+    let _ = p;
+    out.inner
+}
+
+fn staff_color() -> Color32 {
+    let p = pal();
+    p.muted.gamma_multiply(if theme::is_dark() { 0.85 } else { 0.9 })
+}
+
+fn draw(painter: &Painter, org: Pos2, score: &Score, o: &StaffOpts, lay: &Lay, geoms: &[Geom], onsets: &[crate::score::Onset], height: f32, sticky: f32) {
+    let p = pal();
+    let ls = lay.ls;
+    let off = org.to_vec2();
+    let lines = Stroke::new(1.0, staff_color());
+    let ink = p.text;
+    let right = if lay.open { lay.right_end } else { lay.x(lay.total) - 1.15 * ls };
+    let left = org.x;
+    let rhythm_only = geoms.iter().all(|g| g.clef == Clef::Rhythm);
+
+    // A-B loop band
+    if let Some((a, b)) = o.loop_span {
+        let xa = lay.x(a) - 1.15 * ls + off.x;
+        let xb = if b >= lay.total - 0.001 { lay.x(lay.total) - 0.5 * ls } else { lay.bar_x(b) } + off.x;
+        let r = Rect::from_min_max(Pos2::new(xa, org.y + 0.2 * ls), Pos2::new(xb, org.y + height - 0.2 * ls));
+        painter.rect_filled(r, CornerRadius::same(6), p.accent.gamma_multiply(if theme::is_dark() { 0.10 } else { 0.07 }));
+        painter.line_segment([Pos2::new(xa, r.top()), Pos2::new(xa, r.bottom())], Stroke::new(1.2, p.accent));
+        painter.line_segment([Pos2::new(xb, r.top()), Pos2::new(xb, r.bottom())], Stroke::new(1.2, p.accent));
+        theme::paint_label(painter, Pos2::new(xa + 5.0, r.top() + 6.0), Align2::LEFT_CENTER, "A", 9.0, p.accent);
+        theme::paint_label(painter, Pos2::new(xb - 5.0, r.top() + 6.0), Align2::RIGHT_CENTER, "B", 9.0, p.accent);
+    }
+
+    // highlight band behind the current onset
+    if let Some(h) = o.highlight {
+        if let Some(on) = onsets.get(h) {
+            let cx = lay.x(on.start) + off.x;
+            let r = Rect::from_min_max(Pos2::new(cx - 1.0 * ls, org.y + 0.3 * ls), Pos2::new(cx + 1.0 * ls, org.y + height - 0.3 * ls));
+            painter.rect_filled(r, CornerRadius::same(8), p.accent.gamma_multiply(0.16));
+        }
+    }
+
+    // staves
+    for g in geoms {
+        if g.clef == Clef::Rhythm {
+            let y = g.top_y + off.y;
+            painter.line_segment([Pos2::new(left + 0.4 * ls, y), Pos2::new(right + off.x, y)], lines);
+        } else {
+            for i in 0..5 {
+                let y = g.top_y + i as f32 * ls + off.y;
+                painter.line_segment([Pos2::new(left + 0.4 * ls, y), Pos2::new(right + off.x, y)], lines);
+            }
+        }
+    }
+    let top_of = |g: &Geom| if g.clef == Clef::Rhythm { g.top_y - ls } else { g.top_y };
+    let bot_of = |g: &Geom| if g.clef == Clef::Rhythm { g.top_y + ls } else { g.top_y + 4.0 * ls };
+    let first = &geoms[0];
+    let last = &geoms[geoms.len() - 1];
+
+    // barlines
+    let ytop = top_of(first) + off.y;
+    let ybot = bot_of(last) + off.y;
+    let bl = Stroke::new(1.0, ink.gamma_multiply(0.8));
+    if geoms.len() > 1 {
+        for &b in &lay.bars {
+            let x = lay.bar_x(b) + off.x;
+            painter.line_segment([Pos2::new(x, ytop), Pos2::new(x, ybot)], bl);
+        }
+    } else {
+        for &b in &lay.bars {
+            let x = lay.bar_x(b) + off.x;
+            painter.line_segment([Pos2::new(x, ytop), Pos2::new(x, ybot)], bl);
+        }
+    }
+    if !lay.open {
+        let x = lay.bar_x(lay.total) + off.x;
+        painter.line_segment([Pos2::new(x - 0.45 * ls, ytop), Pos2::new(x - 0.45 * ls, ybot)], Stroke::new(1.0, ink));
+        painter.line_segment([Pos2::new(x + 0.1 * ls, ytop), Pos2::new(x + 0.1 * ls, ybot)], Stroke::new(3.0, ink));
+    }
+
+    // onset lookup
+    let onset_of = |t: f32| onsets.iter().position(|on| (on.start - t).abs() < 0.001);
+    let color_for = |t: f32| -> Color32 {
+        match onset_of(t) {
+            Some(i) => {
+                if o.highlight == Some(i) {
+                    p.accent
+                } else {
+                    match o.results.get(i).copied().flatten() {
+                        Some(true) => ink,
+                        Some(false) => p.accent,
+                        None => ink,
+                    }
+                }
+            }
+            None => ink,
+        }
+    };
+
+    // notes
+    let ksig = key_sig_map(score.key);
+    for (si, st) in score.staves.iter().enumerate() {
+        let g = &geoms[si];
+        let mut t = 0.0f32;
+        let mut state: HashMap<(u8, i8), i8> = HashMap::new();
+        let mut next_bar = 0usize;
+        let beams = beam_groups(g, &st.events);
+        for (ei, e) in st.events.iter().enumerate() {
+            while next_bar < lay.bars.len() && lay.bars[next_bar] <= t + 0.001 {
+                state.clear();
+                next_bar += 1;
+            }
+            let cx = lay.x(t) + off.x;
+            let col = color_for(t);
+            if e.is_rest() {
+                draw_rest(painter, g, cx, off.y, e.beats, ls, col);
+            } else {
+                draw_event(painter, g, e, cx, off.y, ls, col, &ksig, &mut state, st.clef == Clef::Rhythm, beams.get(ei).copied().flatten());
+                if o.labels && e.notes.len() == 1 && st.clef != Clef::Rhythm {
+                    let ly = g.bottom_y() + off.y + (stack_below(g, &st.events, ls) - 0.3) * ls;
+                    theme::paint_label(painter, Pos2::new(cx, ly), Align2::CENTER_CENTER, &e.notes[0].pc_name(), 10.0, p.muted);
+                }
+            }
+            t += e.beats;
+        }
+        draw_triplets(painter, g, &st.events, lay, off, ink);
+        draw_beams(painter, g, &st.events, &beams, lay, off, ls, ink);
+    }
+    // pinned header (clefs, key, time): follows the left edge of the visible area when scrolled
+    let header = |left: f32| {
+        if geoms.len() > 1 {
+            let ytop = top_of(first) + off.y;
+            let ybot = bot_of(last) + off.y;
+            let x = left + 0.4 * ls;
+            painter.line_segment([Pos2::new(x, ytop), Pos2::new(x, ybot)], Stroke::new(1.2, ink));
+            draw_brace(painter, x - 0.35 * ls, ytop, ybot, ls, ink);
+        } else if !rhythm_only {
+            let x = left + 0.4 * ls;
+            let ytop = top_of(first) + off.y;
+            let ybot = bot_of(first) + off.y;
+            painter.line_segment([Pos2::new(x, ytop), Pos2::new(x, ybot)], Stroke::new(1.0, staff_color()));
+        }
+
+        // clefs, key and time signature
+        for g in geoms {
+            let by = g.bottom_y() + off.y;
+            let cx0 = left + 0.9 * ls;
+            match g.clef {
+                Clef::Treble => {
+                    let size = TREBLE_SIZE * ls;
+                    // G line is second from bottom
+                    let gy = by - ls + TREBLE_DY * ls;
+                    painter.text(Pos2::new(cx0, gy), Align2::LEFT_CENTER, "\u{1D11E}", FontId::new(size, FontFamily::Proportional), ink);
+                }
+                Clef::Bass => {
+                    let size = BASS_SIZE * ls;
+                    let fy = g.top_y + ls + off.y + BASS_DY * ls;
+                    painter.text(Pos2::new(cx0, fy + 0.0), Align2::LEFT_CENTER, "\u{1D122}", FontId::new(size, FontFamily::Proportional), ink);
+                }
+                Clef::Alto | Clef::Tenor => {
+                    // C clef: its centre sits on the line that is middle C
+                    let cy = g.top_y + c_clef_line(g.clef).unwrap_or(2.0) * ls + off.y;
+                    draw_c_clef(painter, Pos2::new(cx0, cy), ls, ink);
+                }
+                Clef::Rhythm => {}
+            }
+            let mut kx = left + 0.9 * ls + if g.clef == Clef::Rhythm { 0.0 } else { 3.4 * ls };
+            if score.key != 0 && g.clef != Clef::Rhythm {
+                let sharps = score.key > 0;
+                for i in 0..score.key.unsigned_abs() as usize {
+                    let (letter, tdia) = if sharps {
+                        let l = SHARP_ORDER[i];
+                        (l, [38, 35, 39, 36, 33, 37, 34][i])
+                    } else {
+                        let l = FLAT_ORDER[i];
+                        (l, [34, 37, 33, 36, 32, 35, 31][i])
+                    };
+                    let _ = letter;
+                    let dia = match g.clef {
+                        Clef::Treble => tdia,
+                        Clef::Alto => tdia - 7,
+                        Clef::Tenor => {
+                            let d = tdia - 14;
+                            if d < 23 {
+                                d + 7
+                            } else {
+                                d
+                            }
+                        }
+                        _ => tdia - 14,
+                    };
+                    let y = g.dia_y(dia) + off.y;
+                    if sharps {
+                        draw_sharp(painter, Pos2::new(kx + 0.4 * ls, y), ls, ink);
+                    } else {
+                        draw_flat(painter, Pos2::new(kx + 0.35 * ls, y), ls, ink);
+                    }
+                    kx += 1.05 * ls;
+                }
+                kx += 0.6 * ls;
+            }
+            if let Some((n, d)) = score.time.filter(|_| !o.hide_time) {
+                let tx = kx + 0.9 * ls;
+                let f = FontId::new(ls * 2.7, FontFamily::Proportional);
+                let (y1, y2) = if g.clef == Clef::Rhythm {
+                    (g.top_y - ls * 1.0, g.top_y + ls * 1.0)
+                } else {
+                    (g.top_y + ls * 1.0, g.top_y + ls * 3.0)
+                };
+                painter.text(Pos2::new(tx, y1 + off.y), Align2::CENTER_CENTER, n.to_string(), f.clone(), ink);
+                painter.text(Pos2::new(tx, y2 + off.y), Align2::CENTER_CENTER, d.to_string(), f, ink);
+            }
+        }
+
+
+    };
+    if sticky > 0.5 {
+        let hx0 = left + sticky;
+        let hend = hx0 + lay.x0 - 1.0 * ls;
+        let r = Rect::from_min_max(Pos2::new(hx0 - 1.0, top_of(first) + off.y - 2.0 * ls), Pos2::new(hend, bot_of(last) + off.y + 2.0 * ls));
+        painter.rect_filled(r, 0.0, p.surface);
+        for g in geoms {
+            if g.clef == Clef::Rhythm {
+                let y = g.top_y + off.y;
+                painter.line_segment([Pos2::new(hx0, y), Pos2::new(hend, y)], lines);
+            } else {
+                for i in 0..5 {
+                    let y = g.top_y + i as f32 * ls + off.y;
+                    painter.line_segment([Pos2::new(hx0, y), Pos2::new(hend, y)], lines);
+                }
+            }
+        }
+    }
+    header(left + sticky);
+}
+
+
+/// Per event: Some((stem up, beam y relative to the page origin minus offset)) when the event is
+/// part of a beamed pair/group of eighths or sixteenths inside one beat.
+fn beam_groups(g: &Geom, events: &[Event]) -> Vec<Option<(bool, f32)>> {
+    let mut out = vec![None; events.len()];
+    if g.clef == Clef::Rhythm {
+        return out;
+    }
+    let beamable = |e: &Event| !e.is_rest() && !is_triplet(e.beats) && !is_dotted(e.beats) && written(e.beats) < 1.0 && flags_for(written(e.beats)) >= 1;
+    let mut starts = Vec::with_capacity(events.len());
+    let mut t = 0.0f32;
+    for e in events {
+        starts.push(t);
+        t += e.beats;
+    }
+    let mut i = 0;
+    while i < events.len() {
+        if !beamable(&events[i]) {
+            i += 1;
+            continue;
+        }
+        let beat = (starts[i] + 0.001).floor();
+        let mut j = i + 1;
+        while j < events.len() && beamable(&events[j]) && (starts[j] + 0.001).floor() == beat {
+            j += 1;
+        }
+        if j - i >= 2 {
+            let mid = g.mid_y();
+            let (mut lo_dia, mut hi_dia, mut sum, mut n) = (i32::MAX, i32::MIN, 0.0f32, 0.0f32);
+            for e in &events[i..j] {
+                for nt in &e.notes {
+                    lo_dia = lo_dia.min(nt.diatonic());
+                    hi_dia = hi_dia.max(nt.diatonic());
+                    sum += nt.diatonic() as f32;
+                    n += 1.0;
+                }
+            }
+            let up = sum / n.max(1.0) < (g.bottom_dia() + 4) as f32;
+            let tip = if up { (g.dia_y(hi_dia) - 3.5 * g.ls).min(mid) } else { (g.dia_y(lo_dia) + 3.5 * g.ls).max(mid) };
+            for k in i..j {
+                out[k] = Some((up, tip));
+            }
+        }
+        i = j.max(i + 1);
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_beams(painter: &Painter, g: &Geom, events: &[Event], beams: &[Option<(bool, f32)>], lay: &Lay, off: Vec2, ls: f32, col: Color32) {
+    let mut starts = Vec::with_capacity(events.len());
+    let mut t = 0.0f32;
+    for e in events {
+        starts.push(t);
+        t += e.beats;
+    }
+    let _ = g;
+    let rx = 0.62 * ls;
+    let thick = 0.5 * ls;
+    let mut i = 0;
+    while i < events.len() {
+        let Some((up, tip)) = beams[i] else {
+            i += 1;
+            continue;
+        };
+        let mut j = i + 1;
+        while j < events.len() && beams[j].is_some() && (starts[j] + 0.001).floor() == (starts[i] + 0.001).floor() {
+            j += 1;
+        }
+        let sx = |k: usize| lay.x(starts[k]) + off.x + if up { rx * 0.93 } else { -rx * 0.93 };
+        let y = tip + off.y;
+        let dir = if up { 1.0 } else { -1.0 };
+        let bar = |painter: &Painter, x0: f32, x1: f32, row: usize| {
+            let ya = y + dir * row as f32 * 0.85 * ls;
+            let (a, b) = if up { (ya, ya + thick) } else { (ya - thick, ya) };
+            painter.rect_filled(Rect::from_min_max(Pos2::new(x0 - 0.65, a), Pos2::new(x1 + 0.65, b)), 0.0, col);
+        };
+        bar(painter, sx(i), sx(j - 1), 0);
+        // secondary beam over runs of sixteenths (a lone one gets a short stub)
+        let mut k = i;
+        while k < j {
+            if flags_for(written(events[k].beats)) >= 2 {
+                let mut m = k + 1;
+                while m < j && flags_for(written(events[m].beats)) >= 2 {
+                    m += 1;
+                }
+                if m - k >= 2 {
+                    bar(painter, sx(k), sx(m - 1), 1);
+                } else if k > i {
+                    bar(painter, sx(k) - 0.9 * ls, sx(k), 1);
+                } else {
+                    bar(painter, sx(k), sx(k) + 0.9 * ls, 1);
+                }
+                k = m;
+            } else {
+                k += 1;
+            }
+        }
+        i = j;
+    }
+}
+
+/// A small "3" with a bracket over (or under) each run of three triplet notes or rests.
+fn draw_triplets(painter: &Painter, g: &Geom, events: &[Event], lay: &Lay, off: Vec2, col: Color32) {
+    let ls = lay.ls;
+    let mut t = 0.0f32;
+    let mut run: Vec<(f32, &Event)> = Vec::new();
+    let flush = |run: &mut Vec<(f32, &Event)>| {
+        for grp in run.chunks(3) {
+            if grp.len() == 3 {
+                triplet_bracket(painter, g, grp, lay, off, col);
+            }
+        }
+        run.clear();
+    };
+    for e in events {
+        if is_triplet(e.beats) {
+            run.push((t, e));
+        } else {
+            flush(&mut run);
+        }
+        t += e.beats;
+    }
+    flush(&mut run);
+    let _ = ls;
+}
+
+fn triplet_bracket(painter: &Painter, g: &Geom, grp: &[(f32, &Event)], lay: &Lay, off: Vec2, col: Color32) {
+    let ls = lay.ls;
+    let up = grp.iter().find(|(_, e)| !e.is_rest()).map(|(_, e)| stem_up(g, e)).unwrap_or(true);
+    let mid = g.mid_y() + off.y;
+    let mut y = if up { f32::MAX } else { f32::MIN };
+    for (_, e) in grp {
+        let (top, bot) = if e.is_rest() {
+            (mid - 1.4 * ls, mid + 1.4 * ls)
+        } else {
+            let hi_d = e.notes.iter().map(|n| n.diatonic()).max().unwrap();
+            let lo_d = e.notes.iter().map(|n| n.diatonic()).min().unwrap();
+            let top_y = g.dia_y(hi_d) + off.y;
+            let bot_y = g.dia_y(lo_d) + off.y;
+            // stem tip as drawn in draw_event
+            if written(e.beats) < 4.0 {
+                ((bot_y - 3.5 * ls).min(mid).min(top_y), (top_y + 3.5 * ls).max(mid).max(bot_y))
+            } else {
+                (top_y, bot_y)
+            }
+        };
+        y = if up { y.min(top) } else { y.max(bot) };
+    }
+    // keep clear of the staff
+    let staff_top = g.top_y + off.y;
+    let staff_bot = g.bottom_y() + off.y;
+    let y = if up { y.min(staff_top) - 0.9 * ls } else { y.max(staff_bot) + 0.9 * ls };
+    let sx = if up { 0.55 * ls } else { -0.55 * ls };
+    let x0 = lay.x(grp[0].0) + off.x + sx;
+    let x1 = lay.x(grp[2].0) + off.x + sx;
+    let xm = (x0 + x1) / 2.0;
+    let hook = if up { 0.55 * ls } else { -0.55 * ls };
+    let st = Stroke::new(1.1, col);
+    let gap = 0.7 * ls;
+    painter.line_segment([Pos2::new(x0, y + hook), Pos2::new(x0, y)], st);
+    painter.line_segment([Pos2::new(x0, y), Pos2::new(xm - gap, y)], st);
+    painter.line_segment([Pos2::new(xm + gap, y), Pos2::new(x1, y)], st);
+    painter.line_segment([Pos2::new(x1, y), Pos2::new(x1, y + hook)], st);
+    painter.text(Pos2::new(xm, y), Align2::CENTER_CENTER, "3", FontId::new(ls * 1.35, FontFamily::Proportional), col);
+}
+
+/// A C clef centred on `c` (the line that is middle C): two bars and two bowls, 4 spaces tall.
+fn draw_c_clef(painter: &Painter, c: Pos2, ls: f32, col: Color32) {
+    let top = c.y - 2.0 * ls;
+    let bot = c.y + 2.0 * ls;
+    let x = c.x;
+    // thick and thin bars
+    painter.rect_filled(Rect::from_min_max(Pos2::new(x, top), Pos2::new(x + 0.5 * ls, bot)), 0.0, col);
+    painter.line_segment([Pos2::new(x + 0.82 * ls, top), Pos2::new(x + 0.82 * ls, bot)], Stroke::new(1.3, col));
+    // bowls meet at the centre line, opening to the left
+    let st = Stroke::new(1.9, col);
+    let bx = x + 1.0 * ls;
+    let upper = CubicBezierShape::from_points_stroke(
+        [Pos2::new(bx, c.y - 0.12 * ls), Pos2::new(bx + 1.9 * ls, c.y - 0.1 * ls), Pos2::new(bx + 2.1 * ls, c.y - 2.05 * ls), Pos2::new(bx + 0.55 * ls, c.y - 1.85 * ls)],
+        false,
+        Color32::TRANSPARENT,
+        st,
+    );
+    let lower = CubicBezierShape::from_points_stroke(
+        [Pos2::new(bx, c.y + 0.12 * ls), Pos2::new(bx + 1.9 * ls, c.y + 0.1 * ls), Pos2::new(bx + 2.1 * ls, c.y + 2.05 * ls), Pos2::new(bx + 0.55 * ls, c.y + 1.85 * ls)],
+        false,
+        Color32::TRANSPARENT,
+        st,
+    );
+    painter.add(Shape::CubicBezier(upper));
+    painter.add(Shape::CubicBezier(lower));
+    painter.circle_filled(Pos2::new(bx + 0.45 * ls, c.y - 1.78 * ls), 0.2 * ls, col);
+    painter.circle_filled(Pos2::new(bx + 0.45 * ls, c.y + 1.78 * ls), 0.2 * ls, col);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_ghost(painter: &Painter, org: Pos2, score: &Score, gh: &Ghost, lay: &Lay, g: &Geom, si: usize, dia: i32) {
+    let p = pal();
+    let ls = lay.ls;
+    let beat = gh.ends.get(si).copied().unwrap_or(0.0);
+    let cx = lay.x(beat) + org.x;
+    let col = p.accent.gamma_multiply(0.6);
+    if gh.rest {
+        draw_rest(painter, g, cx, org.y, gh.beats, ls, col);
+        return;
+    }
+    let letter = dia.rem_euclid(7) as u8;
+    let acc = gh.acc.unwrap_or(key_sig_map(score.key)[letter as usize]);
+    let note = SpelledNote::new(letter, acc, dia.div_euclid(7) as i8);
+    let e = Event { notes: vec![note], beats: gh.beats };
+    let mut state: HashMap<(u8, i8), i8> = HashMap::new();
+    draw_event(painter, g, &e, cx, org.y, ls, col, &key_sig_map(score.key), &mut state, false, None);
+    theme::paint_label(painter, Pos2::new(cx + 2.0 * ls, g.dia_y(dia) + org.y), Align2::LEFT_CENTER, &note.name(), 9.5, p.accent);
+}
+
+fn stack_below(g: &Geom, events: &[Event], _ls: f32) -> f32 {
+    let (lo, _) = pitch_extent(g, events);
+    (((g.bottom_dia() - lo) as f32 / 2.0) + 1.3).max(1.8) + 0.9
+}
+
+fn draw_brace(painter: &Painter, x: f32, ytop: f32, ybot: f32, ls: f32, color: Color32) {
+    let ymid = (ytop + ybot) / 2.0;
+    let w = 1.1 * ls;
+    let st = Stroke::new(1.6, color);
+    let upper = CubicBezierShape::from_points_stroke(
+        [Pos2::new(x, ytop), Pos2::new(x - w, ytop + (ymid - ytop) * 0.35), Pos2::new(x + w * 0.3, ymid - (ymid - ytop) * 0.35), Pos2::new(x - w, ymid)],
+        false,
+        Color32::TRANSPARENT,
+        st,
+    );
+    let lower = CubicBezierShape::from_points_stroke(
+        [Pos2::new(x - w, ymid), Pos2::new(x + w * 0.3, ymid + (ybot - ymid) * 0.35), Pos2::new(x - w, ybot - (ybot - ymid) * 0.35), Pos2::new(x, ybot)],
+        false,
+        Color32::TRANSPARENT,
+        st,
+    );
+    painter.add(Shape::CubicBezier(upper));
+    painter.add(Shape::CubicBezier(lower));
+}
+
+fn ellipse(c: Pos2, rx: f32, ry: f32, rot: f32) -> Vec<Pos2> {
+    let (s, co) = rot.sin_cos();
+    (0..28)
+        .map(|i| {
+            let a = i as f32 / 28.0 * std::f32::consts::TAU;
+            let (x, y) = (rx * a.cos(), ry * a.sin());
+            Pos2::new(c.x + x * co - y * s, c.y + x * s + y * co)
+        })
+        .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_event(
+    painter: &Painter,
+    g: &Geom,
+    e: &Event,
+    cx: f32,
+    oy: f32,
+    ls: f32,
+    col: Color32,
+    ksig: &[i8; 7],
+    state: &mut HashMap<(u8, i8), i8>,
+    rhythm: bool,
+    beam: Option<(bool, f32)>,
+) {
+    let up = beam.map(|b| b.0).unwrap_or_else(|| stem_up(g, e));
+    let wb = written(e.beats);
+    let filled = wb < 2.0;
+    let whole = wb >= 4.0;
+    let has_stem = wb < 4.0;
+    let (rx, ry, rot) = if whole { (0.72 * ls, 0.5 * ls, 0.0) } else { (0.62 * ls, 0.46 * ls, -0.38) };
+    let mut notes: Vec<SpelledNote> = e.notes.clone();
+    notes.sort_by_key(|n| n.diatonic());
+    // notehead x offsets for seconds
+    let mut xs = vec![cx; notes.len()];
+    for i in 1..notes.len() {
+        if notes[i].diatonic() - notes[i - 1].diatonic() == 1 && xs[i - 1] == cx {
+            xs[i] = if up { cx + 2.0 * rx * 0.92 } else { cx - 2.0 * rx * 0.92 };
+        }
+    }
+    let ys: Vec<f32> = notes.iter().map(|n| g.dia_y(n.diatonic()) + oy).collect();
+    let mut acc_col = 0;
+    for (i, n) in notes.iter().enumerate() {
+        let c = Pos2::new(xs[i], ys[i]);
+        // ledger lines
+        if !rhythm {
+            let d = n.diatonic();
+            let bottom = g.bottom_dia();
+            let top = bottom + 8;
+            let hw = 1.05 * ls;
+            let mut l = bottom - 2;
+            while l >= d {
+                let y = g.dia_y(l) + oy;
+                painter.line_segment([Pos2::new(cx - hw, y), Pos2::new(cx + hw, y)], Stroke::new(1.0, col));
+                l -= 2;
+            }
+            let mut l = top + 2;
+            while l <= d {
+                let y = g.dia_y(l) + oy;
+                painter.line_segment([Pos2::new(cx - hw, y), Pos2::new(cx + hw, y)], Stroke::new(1.0, col));
+                l += 2;
+            }
+        }
+        // head
+        let pts = ellipse(c, rx, ry, rot);
+        if filled {
+            painter.add(Shape::convex_polygon(pts, col, Stroke::NONE));
+        } else {
+            painter.add(Shape::closed_line(pts, Stroke::new(if whole { 2.0 } else { 1.7 }, col)));
+        }
+        // accidental
+        if !rhythm {
+            let cur = state.get(&(n.letter, n.octave)).copied().unwrap_or(ksig[n.letter as usize]);
+            if n.acc != cur {
+                let ax = cx - rx - 0.85 * ls - acc_col as f32 * 1.0 * ls;
+                match n.acc {
+                    1 => draw_sharp(painter, Pos2::new(ax, c.y), ls, col),
+                    -1 => draw_flat(painter, Pos2::new(ax, c.y), ls, col),
+                    0 => draw_natural(painter, Pos2::new(ax, c.y), ls, col),
+                    2 => {
+                        painter.text(Pos2::new(ax, c.y), Align2::CENTER_CENTER, "×", FontId::proportional(ls * 1.8), col);
+                    }
+                    _ => draw_flat(painter, Pos2::new(ax, c.y), ls, col),
+                }
+                state.insert((n.letter, n.octave), n.acc);
+                acc_col += 1;
+            }
+        }
+        // dot
+        if is_dotted(wb) {
+            let on_line = rhythm || (n.diatonic() - g.bottom_dia()).rem_euclid(2) == 0;
+            let dy = if on_line { -ls / 2.0 } else { 0.0 };
+            painter.circle_filled(Pos2::new(xs[i] + rx + 0.55 * ls, c.y + dy), 0.17 * ls + 0.4, col);
+        }
+    }
+    // stem
+    if has_stem {
+        let lo_y = ys[ys.len() - 1].min(ys[0]);
+        let hi_y = ys[ys.len() - 1].max(ys[0]);
+        let mid = g.mid_y() + oy;
+        let sw = Stroke::new(1.3, col);
+        let (sx, y_from, tip) = if up {
+            let tip = (lo_y - 3.5 * ls).min(mid);
+            (cx + rx * 0.93, hi_y, tip)
+        } else {
+            let tip = (hi_y + 3.5 * ls).max(mid);
+            (cx - rx * 0.93, lo_y, tip)
+        };
+        let tip = beam.map(|b| b.1 + oy).unwrap_or(tip);
+        painter.line_segment([Pos2::new(sx, y_from), Pos2::new(sx, tip)], sw);
+        let nf = if beam.is_some() { 0 } else { flags_for(wb) };
+        for f in 0..nf {
+            let d = f as f32 * 0.85 * ls;
+            let (y0, dir) = if up { (tip + d, 1.0) } else { (tip - d, -1.0) };
+            let pts = [
+                Pos2::new(sx, y0),
+                Pos2::new(sx + 0.15 * ls, y0 + dir * 0.9 * ls),
+                Pos2::new(sx + 1.25 * ls, y0 + dir * 1.2 * ls),
+                Pos2::new(sx + 0.85 * ls, y0 + dir * 2.5 * ls),
+            ];
+            painter.add(Shape::CubicBezier(CubicBezierShape::from_points_stroke(pts, false, Color32::TRANSPARENT, Stroke::new(1.7, col))));
+        }
+    }
+}
+
+fn draw_rest(painter: &Painter, g: &Geom, cx: f32, oy: f32, beats: f32, ls: f32, col: Color32) {
+    let beats = written(beats);
+    let top = g.top_y + oy;
+    let mid = g.mid_y() + oy;
+    let w = 1.15 * ls;
+    let st = Stroke::new(1.7, col);
+    if beats >= 4.0 {
+        // hangs from the 4th line (second from top)
+        let y = if g.clef == Clef::Rhythm { mid } else { top + ls };
+        painter.rect_filled(Rect::from_min_size(Pos2::new(cx - w / 2.0, y), Vec2::new(w, 0.5 * ls)), 0.0, col);
+    } else if beats >= 2.0 {
+        let y = mid;
+        painter.rect_filled(Rect::from_min_size(Pos2::new(cx - w / 2.0, y - 0.5 * ls), Vec2::new(w, 0.5 * ls)), 0.0, col);
+    } else if beats >= 1.0 {
+        let pts = vec![
+            Pos2::new(cx + 0.25 * ls, mid - 1.4 * ls),
+            Pos2::new(cx - 0.35 * ls, mid - 0.8 * ls),
+            Pos2::new(cx + 0.3 * ls, mid - 0.2 * ls),
+            Pos2::new(cx - 0.3 * ls, mid + 0.45 * ls),
+            Pos2::new(cx + 0.15 * ls, mid + 0.8 * ls),
+            Pos2::new(cx - 0.35 * ls, mid + 1.0 * ls),
+            Pos2::new(cx - 0.1 * ls, mid + 1.35 * ls),
+        ];
+        painter.add(Shape::line(pts, Stroke::new(2.0, col)));
+    } else {
+        let n = if beats >= 0.49 { 1 } else { 2 };
+        for i in 0..n {
+            let y = mid - 0.4 * ls + i as f32 * 0.9 * ls;
+            painter.circle_filled(Pos2::new(cx - 0.25 * ls, y), 0.26 * ls, col);
+            painter.line_segment([Pos2::new(cx - 0.05 * ls, y + 0.1 * ls), Pos2::new(cx + 0.35 * ls, y - 0.5 * ls)], st);
+            painter.line_segment([Pos2::new(cx + 0.35 * ls, y - 0.5 * ls), Pos2::new(cx - 0.0 * ls, y + 0.9 * ls)], Stroke::new(1.4, col));
+        }
+    }
+    if is_dotted(beats) {
+        painter.circle_filled(Pos2::new(cx + 0.9 * ls, mid - 0.25 * ls), 0.17 * ls + 0.4, col);
+    }
+}
+
+pub fn draw_sharp(painter: &Painter, c: Pos2, ls: f32, col: Color32) {
+    let s = Stroke::new(1.2, col);
+    for dx in [-0.18, 0.2] {
+        painter.line_segment([Pos2::new(c.x + dx * ls, c.y - 1.05 * ls), Pos2::new(c.x + dx * ls, c.y + 1.05 * ls)], s);
+    }
+    let b = Stroke::new(2.4, col);
+    painter.line_segment([Pos2::new(c.x - 0.5 * ls, c.y - 0.12 * ls), Pos2::new(c.x + 0.5 * ls, c.y - 0.5 * ls)], b);
+    painter.line_segment([Pos2::new(c.x - 0.5 * ls, c.y + 0.5 * ls), Pos2::new(c.x + 0.5 * ls, c.y + 0.12 * ls)], b);
+}
+
+pub fn draw_flat(painter: &Painter, c: Pos2, ls: f32, col: Color32) {
+    let s = Stroke::new(1.3, col);
+    let x0 = c.x - 0.22 * ls;
+    painter.line_segment([Pos2::new(x0, c.y - 1.7 * ls), Pos2::new(x0, c.y + 0.55 * ls)], s);
+    let bowl = CubicBezierShape::from_points_stroke(
+        [Pos2::new(x0, c.y + 0.55 * ls), Pos2::new(x0 + 0.9 * ls, c.y + 0.1 * ls), Pos2::new(x0 + 0.75 * ls, c.y - 0.9 * ls), Pos2::new(x0, c.y - 0.25 * ls)],
+        false,
+        Color32::TRANSPARENT,
+        Stroke::new(1.5, col),
+    );
+    painter.add(Shape::CubicBezier(bowl));
+}
+
+pub fn draw_natural(painter: &Painter, c: Pos2, ls: f32, col: Color32) {
+    let s = Stroke::new(1.2, col);
+    let xa = c.x - 0.22 * ls;
+    let xb = c.x + 0.22 * ls;
+    painter.line_segment([Pos2::new(xa, c.y - 1.2 * ls), Pos2::new(xa, c.y + 0.6 * ls)], s);
+    painter.line_segment([Pos2::new(xb, c.y - 0.6 * ls), Pos2::new(xb, c.y + 1.2 * ls)], s);
+    let b = Stroke::new(2.2, col);
+    painter.line_segment([Pos2::new(xa, c.y - 0.3 * ls), Pos2::new(xb, c.y - 0.5 * ls)], b);
+    painter.line_segment([Pos2::new(xa, c.y + 0.5 * ls), Pos2::new(xb, c.y + 0.3 * ls)], b);
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::music::SpelledNote;
+
+    fn dia(s: &str) -> i32 {
+        SpelledNote::parse(s).unwrap().diatonic()
+    }
+
+    /// Diatonic step of the n-th line (0 = bottom) or space.
+    #[test]
+    fn clef_line_and_space_mapping() {
+        // treble: E4 G4 B4 D5 F5 on lines
+        let tb = clef_bottom_dia(Clef::Treble);
+        for (i, n) in ["E4", "G4", "B4", "D5", "F5"].iter().enumerate() {
+            assert_eq!(dia(n), tb + 2 * i as i32, "treble line {i}");
+        }
+        // bass: G2 B2 D3 F3 A3
+        let bb = clef_bottom_dia(Clef::Bass);
+        for (i, n) in ["G2", "B2", "D3", "F3", "A3"].iter().enumerate() {
+            assert_eq!(dia(n), bb + 2 * i as i32, "bass line {i}");
+        }
+        // alto: F3 A3 C4 E4 G4, middle C on the middle line
+        let ab = clef_bottom_dia(Clef::Alto);
+        for (i, n) in ["F3", "A3", "C4", "E4", "G4"].iter().enumerate() {
+            assert_eq!(dia(n), ab + 2 * i as i32, "alto line {i}");
+        }
+        assert_eq!(dia("C4"), ab + 4);
+        // alto spaces: G3 B3 D4 F4
+        for (i, n) in ["G3", "B3", "D4", "F4"].iter().enumerate() {
+            assert_eq!(dia(n), ab + 1 + 2 * i as i32, "alto space {i}");
+        }
+        // tenor: D3 F3 A3 C4 E4, middle C on the fourth line
+        let tn = clef_bottom_dia(Clef::Tenor);
+        for (i, n) in ["D3", "F3", "A3", "C4", "E4"].iter().enumerate() {
+            assert_eq!(dia(n), tn + 2 * i as i32, "tenor line {i}");
+        }
+        assert_eq!(dia("C4"), tn + 6);
+        // the geometry puts middle C at the right height
+        let g = Geom { clef: Clef::Alto, top_y: 100.0, ls: 10.0 };
+        assert!((g.dia_y(dia("C4")) - 120.0).abs() < 1e-4);
+        let g = Geom { clef: Clef::Tenor, top_y: 100.0, ls: 10.0 };
+        assert!((g.dia_y(dia("C4")) - 110.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn triplet_values_are_drawn_as_their_written_note() {
+        assert!(is_triplet(1.0 / 3.0) && is_triplet(2.0 / 3.0) && is_triplet(1.0 / 6.0) && is_triplet(4.0 / 3.0));
+        for b in [0.25f32, 0.5, 0.75, 1.0, 1.5, 2.0, 3.0, 4.0, 0.375] {
+            assert!(!is_triplet(b), "{b}");
+        }
+        assert_eq!(flags_for(1.0 / 3.0), 1, "eighth triplet: one flag");
+        assert_eq!(flags_for(2.0 / 3.0), 0, "quarter triplet: no flag");
+        assert_eq!(flags_for(1.0 / 6.0), 2, "sixteenth triplet: two flags");
+        assert_eq!(flags_for(0.5), 1);
+        assert_eq!(flags_for(0.25), 2);
+        assert_eq!(flags_for(1.0), 0);
+    }
+}
