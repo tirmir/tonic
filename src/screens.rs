@@ -395,6 +395,39 @@ impl App {
                 ui.add_space(2.0);
             }
             let _ = p;
+            use crate::singsongs::{Group, SONGS};
+            for (group, head, note) in [
+                (Group::Traditional, "INDIA & NEPAL  ·  SING ALONG", "Traditional tunes with the melody, sargam syllables and a chord chart. No words are included: sing the ones you know, or add your own."),
+                (Group::Famous, "FAMOUS SONGS  ·  CHORD CHARTS", "Chords only, simplified for beginners. Play the chords, sing from memory, and keep your own lyrics in MY LYRICS."),
+            ] {
+                section(ui, head);
+                ui.label(theme::muted(note).size(13.0));
+                ui.add_space(8.0);
+                for s in SONGS.iter().filter(|s| s.group == group) {
+                    theme::card(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.vertical(|ui| {
+                                ui.set_width((ui.available_width() - 150.0).max(240.0));
+                                let info = if group == Group::Traditional { format!("{}  ·  {}", s.by, s.key_note) } else { format!("{}  ·  {}  ·  {}/{}  ·  {} BPM", s.by, s.key_note, s.time.0, s.time.1, s.bpm as i32) };
+                                ui.label(caption(&info));
+                                ui.add_space(2.0);
+                                ui.label(theme::title(s.title, 19.0));
+                                ui.label(theme::muted(s.blurb).size(13.5));
+                                if !s.caution.is_empty() {
+                                    ui.add_space(2.0);
+                                    ui.label(theme::caption_col(s.caution, p.accent));
+                                }
+                            });
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if Pill::new("SING").kind(PillKind::Accent).width(100.0).show(ui).clicked() {
+                                    act = Some(Act::Sing(s.id.to_string()));
+                                }
+                            });
+                        });
+                    });
+                    ui.add_space(2.0);
+                }
+            }
         });
         if act.is_some() {
             self.pending = act;

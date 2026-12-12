@@ -1120,7 +1120,8 @@ impl Runner {
                 (false, false) => 11.0,
             };
             let clicked = theme::card(ui, |ui| {
-                let opts = StaffOpts::new(sid).ls(ls).highlight(hl).results(&results).labels(p.labels).loop_span(span).pick(is_song);
+                let fb = if is_song { self.follow_beat(audio) } else { None };
+                let opts = StaffOpts::new(sid).ls(ls).highlight(hl).results(&results).labels(p.labels).loop_span(span).pick(is_song).follow_beat(fb);
                 staff_view::show(ui, sc, &opts)
             })
             .inner;
@@ -1340,6 +1341,27 @@ impl Runner {
             }
         };
         ui.label(caption(&hint));
+    }
+
+    /// Continuous playback position in beats while a clock is running (listen / play-in-time), else None.
+    fn follow_beat(&self, audio: &Audio) -> Option<f32> {
+        if let Some(l) = self.listen.filter(|_| audio.seq_active()) {
+            let mut b = l.beat0 + l.t0.elapsed().as_secs_f32() * l.bpm / 60.0;
+            if let Some(len) = l.loop_len {
+                b = l.beat0 + (b - l.beat0).rem_euclid(len);
+            }
+            return Some(b);
+        }
+        let StepState::Play(st) = &self.st else { return None };
+        let run = self.run.as_ref().filter(|_| !st.done)?;
+        let spb = 60.0 / run.bpm;
+        let el = (run.t0.elapsed().as_secs_f64() - run.count_in) as f32;
+        let base = run.sec.map(|s| s.start).unwrap_or(0.0);
+        let rel = match run.sec {
+            Some(s) if el >= 0.0 => el.rem_euclid(s.len * spb),
+            _ => el,
+        };
+        Some(base + rel / spb)
     }
 
     /// Data for the waterfall above the keyboard, or None when it is off.

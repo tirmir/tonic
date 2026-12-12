@@ -42,6 +42,8 @@ pub enum Act {
     Lesson(String),
     Drill(String),
     Song(String),
+    /// Sing-along song (id from `singsongs`).
+    Sing(String),
     Review,
     Sight(u8),
     Nav(Screen),
@@ -64,6 +66,7 @@ pub struct App {
     pub songs: Vec<Song>,
     pub screen: Screen,
     pub runner: Option<Box<Runner>>,
+    pub sing: Option<Box<crate::sing::SingRun>>,
     pub names: bool,
     pub pc_keys: bool,
     pub pending: Option<Act>,
@@ -143,6 +146,7 @@ impl App {
                 "review_run", "sight_run", "sight_result", "light_review_run", "light_sight_run", "light_sight_result",
                 "piano_take", "song_wf", "compose", "piano_take_list", "compose_lower", "light_piano_take", "light_song_wf", "light_compose", "light_piano_take_list", "light_compose_lower",
                 "exam_picker", "exam_alto", "exam_tenor", "exam_result", "exam_review", "light_exam_picker", "light_exam_alto", "light_exam_tenor", "light_exam_result", "light_exam_review", "settings_instrument", "light_settings_instrument", "practice_exams", "light_practice_exams", "triplets", "light_triplets",
+                "songbook_sing", "songbook_famous", "sing_trad", "sing_trad_wf", "sing_famous", "sing_lyrics_edit", "sing_intro", "sing_done", "sing_trad_low", "sing_famous_low", "light_sing_trad_low", "light_songbook_sing", "light_songbook_famous", "light_sing_trad", "light_sing_famous", "light_sing_lyrics_edit", "light_sing_done",
             ]),
             i: 0,
             frame: 0,
@@ -157,6 +161,7 @@ impl App {
             songs: songs::all_songs(),
             screen: Screen::Today,
             runner: None,
+            sing: None,
             names,
             pc_keys: false,
             pending: None,
@@ -216,6 +221,13 @@ impl App {
         }
     }
 
+    pub fn start_sing(&mut self, id: &str) {
+        if let Some(song) = crate::singsongs::find(id) {
+            let seen = self.progress.settings.sing_intro_seen;
+            self.sing = Some(Box::new(crate::sing::SingRun::new(song, seen, self.snap.is_none())));
+        }
+    }
+
     pub fn plan_act(&self, a: &PlanAct) -> Option<Act> {
         match a {
             PlanAct::Drill(id) => Some(Act::Drill(id.clone())),
@@ -231,7 +243,10 @@ impl App {
             self.rec_stop();
         }
         self.audio.stop();
+        // leaving a sing-along drops its microphone
+        self.sing = None;
         match a {
+            Act::Sing(id) => self.start_sing(&id),
             Act::Lesson(id) => self.start_lesson(&id),
             Act::Drill(id) => self.start_drill(&id),
             Act::Song(id) => self.start_song(&id),
@@ -250,6 +265,12 @@ impl App {
 
     pub fn next_incomplete(&self) -> Option<&Lesson> {
         self.units.iter().flat_map(|u| u.lessons.iter()).find(|l| !self.progress.is_done(&l.id))
+    }
+
+    fn close_sing(&mut self) {
+        self.audio.stop();
+        self.audio.all_off();
+        self.sing = None;
     }
 
     fn close_runner(&mut self) {
@@ -309,6 +330,7 @@ impl App {
         let active = focused
             && match &self.runner {
                 Some(r) => !r.finished && since(self.last_interact) < IDLE_RUNNER,
+                None if self.sing.is_some() => since(self.last_interact) < IDLE_RUNNER,
                 None if self.screen == Screen::Exam => self.exam.phase == crate::exam_ui::Phase::Paper && since(self.last_interact) < IDLE_RUNNER,
                 None => self.screen == Screen::Piano && self.last_note.map(|t| since(t) < IDLE_PIANO).unwrap_or(false),
             };
@@ -322,7 +344,7 @@ impl App {
             }
             // keep frames coming once a second even without input
             ctx.request_repaint_after(Duration::from_secs(1));
-        } else if self.runner.is_some() || self.screen == Screen::Piano || self.screen == Screen::Exam {
+        } else if self.runner.is_some() || self.sing.is_some() || self.screen == Screen::Piano || self.screen == Screen::Exam {
             ctx.request_repaint_after(Duration::from_secs(1));
         }
         if self.dirty && now.duration_since(self.last_save).as_secs() >= 30 {
@@ -377,6 +399,8 @@ impl App {
         }
         if let Some(r) = &mut self.runner {
             r.on_events(&events, &self.audio);
+        } else if let Some(sg) = &mut self.sing {
+            sg.on_events(&events);
         } else if self.screen == Screen::Exam {
             self.exam.on_events(&events, &self.audio);
         }
@@ -652,6 +676,49 @@ impl App {
         }
     }
 
+    fn sing_view(&mut self, ui: &mut Ui) {
+        let p = pal();
+        let Some(mut r) = self.sing.take() else { return };
+        let mut close = false;
+        let (lo, hi) = r.dock_range();
+        let show = r.dock_keys();
+        let wf = r.wf_frame(lo, hi, 150.0);
+        let mut wf_click: Option<usize> = None;
+        egui::Panel::bottom("dock")
+            .resizable(false)
+            .frame(egui::Frame::new().fill(p.surface).stroke(Stroke::new(1.0, p.line)).inner_margin(Margin { left: 0, right: 0, top: 10, bottom: 14 }))
+            .show(ui, |ui| match &wf {
+                Some(d) => {
+                    let mut hook = |ui: &mut Ui| {
+                        wf_click = crate::waterfall::show(ui, d);
+                    };
+                    self.dock_ex(ui, "dock", lo, hi, &show, &[], 110.0, false, false, Some(&mut hook));
+                }
+                None => self.dock(ui, "dock", lo, hi, &show, &[], 132.0, false, true),
+            });
+        if let Some(b) = wf_click {
+            r.pick_bar(b, &self.audio);
+        }
+        egui::Panel::top("shead").resizable(false).frame(egui::Frame::new().fill(p.bg)).show(ui, |ui| {
+            close = r.header(ui);
+        });
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(p.bg)).show(ui, |ui| {
+            r.body(ui, &self.audio, self.names);
+        });
+        if r.intro_dismissed {
+            r.intro_dismissed = false;
+            self.progress.settings.sing_intro_seen = true;
+            self.progress.save();
+        }
+        if r.take_finished() {
+            self.progress.mark_today();
+        }
+        self.sing = Some(r);
+        if close {
+            self.close_sing();
+        }
+    }
+
     // ------------------------------------------------------------ snapshots
 
     fn snapshot_step(&mut self, ctx: &egui::Context) {
@@ -815,6 +882,57 @@ impl App {
                 }
             }
             "triplets" => goto(self, "13.3", 0),
+            "songbook_sing" => {
+                self.screen = Screen::Songbook;
+                self.snap_scroll = Some(560.0);
+            }
+            "songbook_famous" => {
+                self.screen = Screen::Songbook;
+                self.snap_scroll = Some(1240.0);
+            }
+            "sing_trad" | "sing_trad_wf" | "sing_trad_low" => {
+                self.screen = Screen::Songbook;
+                self.start_sing("raghupati");
+                if let Some(r) = &mut self.sing {
+                    r.snapshot(Some(10.0), true, false);
+                    r.snapshot_sing(-22.0, true, 78);
+                    r.wf = scene == "sing_trad_wf";
+                    r.ab = Some((1, 2));
+                }
+                if scene == "sing_trad_low" {
+                    self.snap_scroll = Some(700.0);
+                }
+            }
+            "sing_famous" | "sing_famous_low" => {
+                self.screen = Screen::Songbook;
+                self.start_sing("kabira");
+                if let Some(r) = &mut self.sing {
+                    r.snapshot(Some(13.0), true, false);
+                    r.snapshot_sing(12.0, false, 64);
+                }
+                if scene == "sing_famous_low" {
+                    self.snap_scroll = Some(700.0);
+                }
+            }
+            "sing_lyrics_edit" => {
+                self.screen = Screen::Songbook;
+                self.start_sing("resham");
+                if let Some(r) = &mut self.sing {
+                    r.snapshot(None, true, true);
+                }
+            }
+            "sing_intro" => {
+                self.screen = Screen::Songbook;
+                self.start_sing("jana");
+            }
+            "sing_done" => {
+                self.screen = Screen::Songbook;
+                self.start_sing("jana");
+                if let Some(r) = &mut self.sing {
+                    r.snapshot_done();
+                    r.snapshot_sing(8.0, true, 81);
+                }
+            }
             "done" => {
                 self.start_lesson("1.1");
                 if let Some(r) = &mut self.runner {
@@ -857,6 +975,8 @@ impl eframe::App for App {
         }
         if self.runner.is_some() {
             self.runner_view(ui);
+        } else if self.sing.is_some() {
+            self.sing_view(ui);
         } else if self.screen == Screen::Exam && self.exam.phase != crate::exam_ui::Phase::Picker {
             self.exam_view(ui);
         } else {

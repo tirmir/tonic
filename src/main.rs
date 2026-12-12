@@ -37,6 +37,12 @@ mod extras;
 mod compose;
 mod compose_ui;
 mod midifile;
+mod lyrics;
+mod mic;
+mod pitch;
+mod sargam;
+mod sing;
+mod singsongs;
 mod takes;
 mod waterfall;
 

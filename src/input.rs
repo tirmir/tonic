@@ -101,13 +101,21 @@ impl Input {
 
     /// Read computer-keyboard events from egui into the queue.
     pub fn poll_keys(&mut self, ctx: &egui::Context) {
+        // a focused text box owns the keyboard: no notes, taps or octave shifts, and any note
+        // still held from before focus moved is released so it cannot get stuck
         if ctx.egui_wants_keyboard_input() {
+            let keys: Vec<Key> = self.pc_down.keys().cloned().collect();
+            for k in keys {
+                if let Some(m) = self.pc_down.remove(&k) {
+                    self.push(m, false, 0.0, Source::Pc);
+                }
+            }
             return;
         }
         let events = ctx.input(|i| i.events.clone());
         for e in events {
             if let egui::Event::Key { key, pressed, repeat, modifiers, .. } = e {
-                if modifiers.command || modifiers.ctrl || modifiers.alt {
+                if modifiers.command || modifiers.mac_cmd || modifiers.ctrl || modifiers.alt {
                     continue;
                 }
                 if key == Key::Space {

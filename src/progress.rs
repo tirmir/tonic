@@ -43,6 +43,8 @@ pub struct Settings {
     pub goal_minutes: u32,
     /// Play the piano from the sample library (when one is installed).
     pub instrument_sampled: bool,
+    /// The sing-along intro card has been dismissed.
+    pub sing_intro_seen: bool,
 }
 
 impl Default for Settings {
@@ -57,6 +59,7 @@ impl Default for Settings {
             reminder_min: 0,
             goal_minutes: 15,
             instrument_sampled: false,
+            sing_intro_seen: false,
         }
     }
 }

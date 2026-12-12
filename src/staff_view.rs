@@ -23,8 +23,12 @@ pub struct StaffOpts<'a> {
     pub ghost: Option<Ghost>,
     /// Scroll so this beat is in view whenever it changes (editing).
     pub scroll_to: Option<f32>,
+    /// Continuous playback position in beats (a running clock): the staff glides with it.
+    pub follow_beat: Option<f32>,
     /// Draw bar-lines but not the time signature ("which time signature?" questions).
     pub hide_time: bool,
+    /// Text under each event of the first staff (rests included, empty = none): sargam syllables.
+    pub texts: Option<&'a [String]>,
 }
 
 /// A translucent note that follows the pointer where the next note would go (composer).
@@ -49,7 +53,7 @@ pub struct StaffPick {
 
 impl<'a> StaffOpts<'a> {
     pub fn new(id: &'a str) -> Self {
-        StaffOpts { id, ls: 11.0, highlight: None, results: &[], labels: false, loop_span: None, pick: false, open_end: false, ghost: None, scroll_to: None, hide_time: false }
+        StaffOpts { id, ls: 11.0, highlight: None, results: &[], labels: false, loop_span: None, pick: false, open_end: false, ghost: None, scroll_to: None, follow_beat: None, hide_time: false, texts: None }
     }
     pub fn loop_span(mut self, s: Option<(f32, f32)>) -> Self {
         self.loop_span = s;
@@ -65,6 +69,10 @@ impl<'a> StaffOpts<'a> {
     }
     pub fn scroll_to(mut self, b: Option<f32>) -> Self {
         self.scroll_to = b;
+        self
+    }
+    pub fn follow_beat(mut self, b: Option<f32>) -> Self {
+        self.follow_beat = b;
         self
     }
     pub fn ghost(mut self, g: Option<Ghost>) -> Self {
@@ -85,6 +93,10 @@ impl<'a> StaffOpts<'a> {
     }
     pub fn results(mut self, r: &'a [Option<bool>]) -> Self {
         self.results = r;
+        self
+    }
+    pub fn texts(mut self, t: Option<&'a [String]>) -> Self {
+        self.texts = t;
         self
     }
     pub fn labels(mut self, l: bool) -> Self {
@@ -177,6 +189,15 @@ impl Lay {
     fn x(&self, t: f32) -> f32 {
         let kk = if !self.open && (t - self.total).abs() < 0.001 { self.bars.len() + 1 } else { self.k(t) };
         self.x0 + t * self.ppb + kk as f32 * self.pad
+    }
+    /// Like `x` but the per-bar padding ramps in smoothly across each bar, so a steadily
+    /// advancing beat gives a steadily advancing x.
+    fn x_cont(&self, t: f32) -> f32 {
+        let k = self.k(t);
+        let prev = if k == 0 { 0.0 } else { self.bars[k - 1] };
+        let next = self.bars.get(k).copied().unwrap_or(self.total.max(prev + 0.001));
+        let frac = ((t - prev) / (next - prev).max(0.001)).clamp(0.0, 1.0);
+        self.x0 + t * self.ppb + (k as f32 + frac) * self.pad
     }
     fn bar_x(&self, t: f32) -> f32 {
         let kk = if !self.open && (t - self.total).abs() < 0.001 { self.bars.len() + 1 } else { self.k(t) };
@@ -319,43 +340,52 @@ pub fn show(ui: &mut egui::Ui, score: &Score, o: &StaffOpts) -> Option<StaffPick
     let mut lay = Lay { ls, x0, ppb, pad: 2.0 * ls, bars, total, open: o.open_end, right_end: 0.0 };
     let end_beat = o.ghost.as_ref().map(|g| g.ends.iter().copied().fold(total, f32::max)).unwrap_or(total);
     let width = if o.open_end { lay.x(end_beat) + 6.0 * ls } else { lay.x(total) + 0.6 * ls };
-    let (geoms, height) = stack(score, ls, o.labels, o.open_end, 0.0);
+    let (geoms, height) = stack(score, ls, o.labels || o.texts.is_some(), o.open_end, 0.0);
     let avail = ui.available_width();
     lay.right_end = width.max(avail) - 0.3 * ls;
 
-    // auto scroll
-    let id = ui.id().with(("staff", o.id));
-    let last: Option<usize> = ui.data(|d| d.get_temp(id)).unwrap_or(None);
-    let mut sa = egui::ScrollArea::horizontal()
-        .id_salt(("staffscroll", o.id))
-        .auto_shrink([false, true])
-        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden);
-    if o.highlight != last {
-        ui.data_mut(|d| d.insert_temp(id, o.highlight));
-        if let Some(h) = o.highlight {
-            if let Some(on) = onsets.get(h) {
-                let hx = lay.x(on.start);
-                sa = sa.horizontal_scroll_offset((hx - avail * 0.35).max(0.0));
-            }
-        } else {
-            sa = sa.horizontal_scroll_offset(0.0);
+    // smooth scrolling: our own position, eased every frame, drawn with a translated painter
+    let max_scroll = (width - avail).max(0.0);
+    let sid = ui.scope_id().with(("staffscroll", o.id));
+    let mut st: ScrollState = ui.data(|d| d.get_temp(sid)).unwrap_or(ScrollState { pos: f32::NAN, goal: f32::NAN });
+    let follow = o.follow_beat.is_some();
+    let target = if let Some(b) = o.follow_beat {
+        lay.x_cont(b) - avail * 0.35
+    } else if let Some(h) = o.highlight {
+        onsets.get(h).map(|on| lay.x(on.start) - avail * 0.35).unwrap_or(0.0)
+    } else if let Some(b) = o.scroll_to {
+        let tx = lay.x(b);
+        if tx > avail - 6.0 * ls { tx - avail * 0.75 } else { 0.0 }
+    } else {
+        0.0
+    }
+    .clamp(0.0, max_scroll);
+    let dt = ui.ctx().input(|i| i.stable_dt).clamp(0.0, 0.1);
+    if st.pos.is_nan() {
+        st = ScrollState { pos: target, goal: target };
+    }
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(avail, height), if o.pick { Sense::click() } else { Sense::hover() });
+    // manual scrolling (wheel / trackpad) when nothing is driving the staff
+    if !follow && resp.hovered() && max_scroll > 0.0 {
+        let dx = ui.ctx().input(|i| i.smooth_scroll_delta.x);
+        if dx != 0.0 {
+            st.pos = (st.pos - dx).clamp(0.0, max_scroll);
+            st.goal = target;
         }
     }
-    if let (Some(b), None) = (o.scroll_to, o.highlight) {
-        let sid = ui.scope_id().with(("staffscroll_to", o.id));
-        let last: Option<u32> = ui.data(|d| d.get_temp(sid));
-        if last != Some(b.to_bits()) {
-            ui.data_mut(|d| d.insert_temp(sid, b.to_bits()));
-            let tx = lay.x(b);
-            sa = sa.horizontal_scroll_offset(if tx > avail - 6.0 * ls { tx - avail * 0.75 } else { 0.0 });
-        }
+    if follow || (target - st.goal).abs() > 0.01 || (target - st.pos).abs() > 0.1 {
+        st.goal = target;
+        st.pos = scroll_step(st.pos, target, dt, follow);
     }
-    let out = sa.show(ui, |ui| {
-        let w = width.max(avail);
-        let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, height), if o.pick { Sense::click() } else { Sense::hover() });
+    st.pos = st.pos.clamp(0.0, max_scroll);
+    ui.data_mut(|d| d.insert_temp(sid, st));
+    if follow || (target - st.pos).abs() > 0.1 {
+        ui.ctx().request_repaint();
+    }
+    let out = (|| -> Option<StaffPick> {
+        let org = Pos2::new(rect.min.x - st.pos, rect.min.y);
         let painter = ui.painter_at(rect);
-        let sticky = (ui.clip_rect().left() - rect.min.x).max(0.0);
-        draw(&painter, rect.min, score, o, &lay, &geoms, &onsets, height, sticky);
+        draw(&painter, org, score, o, &lay, &geoms, &onsets, height, st.pos);
         // staff and diatonic step under the pointer
         let under = |pos: Pos2| -> Option<(usize, i32)> {
             let y = pos.y - rect.min.y;
@@ -368,11 +398,11 @@ pub fn show(ui: &mut egui::Ui, score: &Score, o: &StaffOpts) -> Option<StaffPick
         };
         let hover = if o.ghost.is_some() { resp.hover_pos().and_then(|p| under(p).map(|u| (p, u))) } else { None };
         if let (Some(gh), Some((_, (si, dia)))) = (&o.ghost, hover) {
-            draw_ghost(&painter, rect.min, score, gh, &lay, &geoms[si], si, dia);
+            draw_ghost(&painter, org, score, gh, &lay, &geoms[si], si, dia);
         }
         if o.pick && resp.clicked() {
             if let Some(pos) = resp.interact_pointer_pos() {
-                let x = pos.x - rect.min.x;
+                let x = pos.x - org.x;
                 let beat = onsets.iter().min_by(|a, b| (lay.x(a.start) - x).abs().partial_cmp(&(lay.x(b.start) - x).abs()).unwrap()).map(|n| n.start).unwrap_or(0.0);
                 if let Some((staff, dia)) = under(pos) {
                     return Some(StaffPick { beat, staff, dia });
@@ -380,9 +410,23 @@ pub fn show(ui: &mut egui::Ui, score: &Score, o: &StaffOpts) -> Option<StaffPick
             }
         }
         None
-    });
+    })();
     let _ = p;
-    out.inner
+    out
+}
+
+#[derive(Clone, Copy)]
+struct ScrollState {
+    pos: f32,
+    goal: f32,
+}
+
+/// One frame of staff scrolling. Exponential smoothing (no overshoot, frame-rate independent):
+/// gentle while following a clock (constant velocity with a small constant lag), a touch faster
+/// for note-by-note moves, and quicker still for backward jumps (restart / loop) instead of a snap.
+fn scroll_step(pos: f32, target: f32, dt: f32, follow: bool) -> f32 {
+    let k = if target < pos { 14.0 } else if follow { 7.0 } else { 9.0 };
+    pos + (target - pos) * (1.0 - (-dt * k).exp())
 }
 
 fn staff_color() -> Color32 {
@@ -497,7 +541,13 @@ fn draw(painter: &Painter, org: Pos2, score: &Score, o: &StaffOpts, lay: &Lay, g
                 draw_rest(painter, g, cx, off.y, e.beats, ls, col);
             } else {
                 draw_event(painter, g, e, cx, off.y, ls, col, &ksig, &mut state, st.clef == Clef::Rhythm, beams.get(ei).copied().flatten());
-                if o.labels && e.notes.len() == 1 && st.clef != Clef::Rhythm {
+                if let (Some(tx), 0) = (o.texts, si) {
+                    if let Some(txt) = tx.get(ei).filter(|x| !x.is_empty()) {
+                        let ly = g.bottom_y() + off.y + (stack_below(g, &st.events, ls) - 0.3) * ls;
+                        let now = o.highlight.and_then(|h| onsets.get(h)).map(|on| (on.start - t).abs() < 0.001).unwrap_or(false);
+                        painter.text(Pos2::new(cx, ly), Align2::CENTER_CENTER, txt, FontId::new(11.5, FontFamily::Proportional), if now { p.accent } else { p.text });
+                    }
+                } else if o.labels && e.notes.len() == 1 && st.clef != Clef::Rhythm {
                     let ly = g.bottom_y() + off.y + (stack_below(g, &st.events, ls) - 0.3) * ls;
                     theme::paint_label(painter, Pos2::new(cx, ly), Align2::CENTER_CENTER, &e.notes[0].pc_name(), 10.0, p.muted);
                 }
@@ -1057,6 +1107,64 @@ pub fn draw_natural(painter: &Painter, c: Pos2, ls: f32, col: Color32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn run_scroll(fps: f32, secs: f32, follow: bool) -> Vec<f32> {
+        let (mut pos, v) = (0.0f32, 120.0f32);
+        let mut out = vec![];
+        let n = (fps * secs) as usize;
+        for i in 1..=n {
+            let t = i as f32 / fps;
+            let target = if follow { v * t } else { 300.0 };
+            pos = scroll_step(pos, target, 1.0 / fps, follow);
+            out.push(pos);
+        }
+        out
+    }
+
+    #[test]
+    fn scroll_is_monotonic_and_never_overshoots() {
+        for fps in [30.0, 60.0, 120.0] {
+            let v = run_scroll(fps, 2.0, false);
+            assert!(v.windows(2).all(|w| w[1] >= w[0]));
+            assert!(v.iter().all(|&p| p <= 300.0));
+            assert!((v.last().unwrap() - 300.0).abs() < 0.5, "converges");
+            // backward jump eases, never goes past the target
+            let mut p = 500.0f32;
+            for _ in 0..(fps as usize) {
+                let n = scroll_step(p, 100.0, 1.0 / fps, false);
+                assert!(n <= p && n >= 100.0);
+                p = n;
+            }
+            assert!(p < 101.0);
+        }
+    }
+
+    #[test]
+    fn scroll_is_frame_rate_independent_and_steady_when_following() {
+        let at = |fps: f32| *run_scroll(fps, 1.0, false).last().unwrap();
+        assert!((at(30.0) - at(120.0)).abs() < 0.01 && (at(60.0) - at(120.0)).abs() < 0.01);
+        for fps in [30.0, 60.0, 120.0] {
+            let v = run_scroll(fps, 3.0, true);
+            // after the start-up transient, per-frame steps are constant (= velocity / fps)
+            let steps: Vec<f32> = v.windows(2).skip((fps * 1.5) as usize).map(|w| w[1] - w[0]).collect();
+            let want = 120.0 / fps;
+            assert!(steps.iter().all(|s| (s - want).abs() < want * 0.01), "{fps}: {steps:?}");
+        }
+    }
+
+    #[test]
+    fn x_cont_is_continuous_across_barlines() {
+        let lay = Lay { ls: 10.0, x0: 50.0, ppb: 40.0, pad: 20.0, bars: vec![4.0, 8.0], total: 12.0, open: false, right_end: 0.0 };
+        let mut prev = lay.x_cont(0.0);
+        let mut t = 0.0;
+        while t < 12.0 {
+            t += 0.05;
+            let x = lay.x_cont(t);
+            assert!(x >= prev && x - prev < 0.05 * 40.0 + 0.05 * 20.0 / 4.0 + 0.01, "t={t}");
+            prev = x;
+        }
+    }
+
     use crate::music::SpelledNote;
 
     fn dia(s: &str) -> i32 {
