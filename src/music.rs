@@ -80,6 +80,27 @@ impl SpelledNote {
     }
 }
 
+/// The spelling a group of notes asks for: flats, sharps, or no say (no accidentals).
+pub fn flats_of<'a>(notes: impl IntoIterator<Item = &'a SpelledNote>) -> Option<bool> {
+    let (mut flat, mut sharp) = (false, false);
+    for n in notes {
+        flat |= n.acc < 0;
+        sharp |= n.acc > 0;
+    }
+    (flat != sharp).then_some(flat)
+}
+
+/// The same for written text: "B♭" or "Db4" ask for flats, "F♯" or "C#4" for sharps. Text that
+/// has both, or neither, has no say.
+pub fn flats_in_text(text: &str) -> Option<bool> {
+    let c: Vec<char> = text.chars().collect();
+    // ASCII accidentals only count in note spellings such as "Bb4"
+    let ascii = |sign: char| c.windows(3).any(|w| ('A'..='G').contains(&w[0]) && w[1] == sign && w[2].is_ascii_digit());
+    let flat = c.contains(&'♭') || ascii('b');
+    let sharp = c.contains(&'♯') || ascii('#');
+    (flat != sharp).then_some(flat)
+}
+
 pub fn acc_str(acc: i8) -> &'static str {
     match acc {
         -2 => "𝄫",
@@ -379,6 +400,21 @@ mod tests {
         assert_eq!(SpelledNote::parse("Bb3").unwrap().midi(), 58);
         assert_eq!(SpelledNote::parse("A0").unwrap().midi(), 21);
         assert_eq!(SpelledNote::parse("C4").unwrap().diatonic(), 28);
+    }
+
+    #[test]
+    fn black_keys_take_their_spelling_from_the_context() {
+        for (root, want) in [("F4", "B♭"), ("Bb4", "E♭")] {
+            let scale = spell_scale(SpelledNote::parse(root).unwrap(), &SCALES[0]);
+            let flats = flats_of(&scale).unwrap_or(false);
+            let pc = SpelledNote::parse(&format!("{}4", if want == "B♭" { "Bb" } else { "Eb" })).unwrap().midi();
+            assert_eq!(midi_pc_name(pc, flats), want);
+        }
+        assert_eq!(flats_in_text("C4+Eb4+Gb4"), Some(true));
+        assert_eq!(flats_in_text("Play B♭."), Some(true));
+        assert_eq!(flats_in_text("C#4 Db4"), None);
+        assert_eq!(flats_in_text("Bar 2 begins"), None);
+        assert_eq!(flats_of(&[]), None);
     }
 
     #[test]

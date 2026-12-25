@@ -12,15 +12,16 @@ pub struct Song {
     pub score: Score,
 }
 
+// Checked against the two "Mary had a little lamb" settings at musicaviva.com (England).
 pub fn mary() -> Score {
     Score::new(
         Clef::Treble,
-        "E4q D4q C4q D4q | E4q E4q E4h | D4q D4q D4h | E4q G4q G4h | E4q D4q C4q D4q | E4q E4q E4q E4q | D4q D4q E4q D4q | C4w",
+        "E4^3q D4^2q C4^1q D4^2q | E4^3q E4^3q E4^3h | D4^2q D4^2q D4^2h | E4^3q G4^5q G4^5h | E4^3q D4^2q C4^1q D4^2q | E4^3q E4^3q E4^3q E4^3q | D4^2q D4^2q E4^3q D4^2q | C4^1w",
     )
 }
 
-pub const ODE_RH: &str = "E4q E4q F4q G4q | G4q F4q E4q D4q | C4q C4q D4q E4q | E4q. D4e D4h | E4q E4q F4q G4q | G4q F4q E4q D4q | C4q C4q D4q E4q | D4q. C4e C4h";
-pub const ODE_LH: &str = "C3w | G3w | C3w | G3w | C3w | G3w | C3w | G3h C3h";
+pub const ODE_RH: &str = "E4^3q E4^3q F4^4q G4^5q | G4^5q F4^4q E4^3q D4^2q | C4^1q C4^1q D4^2q E4^3q | E4^3q. D4^2e D4^2h | E4^3q E4^3q F4^4q G4^5q | G4^5q F4^4q E4^3q D4^2q | C4^1q C4^1q D4^2q E4^3q | D4^2q. C4^1e C4^1h";
+pub const ODE_LH: &str = "C3^5w | G3^1w | C3^5w | G3^1w | C3^5w | G3^1w | C3^5w | G3^1h C3^5h";
 
 pub fn ode_rh() -> Score {
     Score::new(Clef::Treble, ODE_RH)
@@ -33,42 +34,49 @@ pub fn ode_both() -> Score {
 pub fn twinkle() -> Score {
     Score::new(
         Clef::Treble,
-        "C4q C4q G4q G4q | A4q A4q G4h | F4q F4q E4q E4q | D4q D4q C4h | G4q G4q F4q F4q | E4q E4q D4h | G4q G4q F4q F4q | E4q E4q D4h | C4q C4q G4q G4q | A4q A4q G4h | F4q F4q E4q E4q | D4q D4q C4h",
+        "C4^1q C4^1q G4^4q G4^4q | A4^5q A4^5q G4^4h | F4^4q F4^4q E4^3q E4^3q | D4^2q D4^2q C4^1h | G4^5q G4^5q F4^4q F4^4q | E4^3q E4^3q D4^2h | G4^5q G4^5q F4^4q F4^4q | E4^3q E4^3q D4^2h | C4^1q C4^1q G4^4q G4^4q | A4^5q A4^5q G4^4h | F4^4q F4^4q E4^3q E4^3q | D4^2q D4^2q C4^1h",
     )
 }
 
 pub fn jingle() -> Score {
     Score::new(
         Clef::Treble,
-        "E4q E4q E4h | E4q E4q E4h | E4q G4q C4q. D4e | E4w | F4q F4q F4q. F4e | F4q E4q E4q E4e E4e | E4q D4q D4q E4q | D4h G4h",
+        "E4^3q E4^3q E4^3h | E4^3q E4^3q E4^3h | E4^3q G4^5q C4^1q. D4^2e | E4^3w | F4^4q F4^4q F4^4q. F4^4e | F4^4q E4^3q E4^3q E4^3e E4^3e | E4^3q D4^2q D4^2q E4^3q | D4^2h G4^5h",
     )
 }
 
+// Sources (cross-checked, transposed to C, note values doubled): the march in
+// https://abcnotation.com/tunePage?a=trillian.mit.edu%2F%7Ejc%2Fmusic%2Fabc%2Fsession%2FSAFD%2Fmarch%2FWhen_the_Saints_Go_Marching_In-G-16-2%2F0000
+// and the pipe setting "SAINTMAR" in the same collection (ornaments dropped). Where one holds
+// a note across a barline and the other strikes it again (bars 9 and 13), a rest is written.
 pub fn saints() -> Score {
     Score::new(
         Clef::Treble,
-        "rq C4q E4q F4q | G4h. rq | rq C4q E4q F4q | G4h. rq | rq C4q E4q F4q | G4q E4q C4q E4q | D4h. rq | rq E4q E4q D4q | C4w",
+        "rq C4^1q E4^3q F4^4q | G4^5w | rq C4^1q E4^3q F4^4q | G4^5w | rq C4^1q E4^3q F4^4q | G4^5h E4^3h | C4^1h E4^3h | D4^2w | rh E4^3q D4^2q | C4^1h. C4^1q | E4^3h G4^5h | G4^5q F4^4h. | rh E4^3q F4^4q | G4^5h E4^3h | C4^1h D4^2h | C4^1w",
     )
 }
 
 pub fn au_clair() -> Score {
     Score::new(
         Clef::Treble,
-        "C4q C4q C4q D4q | E4h D4h | C4q E4q D4q D4q | C4w | C4q C4q C4q D4q | E4h D4h | C4q E4q D4q D4q | C4w | D4q D4q D4q D4q | A4h A4h | D4q C4q B4q A4q | G4w | C4q C4q C4q D4q | E4h D4h | C4q E4q D4q D4q | C4w",
+        "C4^1q C4^1q C4^1q D4^2q | E4^3h D4^2h | C4^1q E4^3q D4^2q D4^2q | C4^1w | C4^1q C4^1q C4^1q D4^2q | E4^3h D4^2h | C4^1q E4^3q D4^2q D4^2q | C4^1w | D4^5q D4^5q D4^5q D4^5q | A3^2h A3^2h | D4^5q C4^4q B3^3q A3^2q | G3^1w | C4^1q C4^1q C4^1q D4^2q | E4^3h D4^2h | C4^1q E4^3q D4^2q D4^2q | C4^1w",
     )
 }
 
+// Source (first eight bars, ending on E): "Lightly Row" in The Everyday Song Book (1927),
+// https://abcnotation.com/tunePage?a=trillian.mit.edu%2F%7Ejc%2Fmusic%2Fbook%2FEverydaySongBook%2F097_Lightly_Row%2F0000
 pub fn lightly_row() -> Score {
     Score::new(
         Clef::Treble,
-        "G4q E4q E4h | F4q D4q D4h | C4q D4q E4q F4q | G4q G4q G4h | G4q E4q E4q E4q | F4q D4q D4q D4q | C4q E4q G4q G4q | E4w",
+        "G4^5q E4^3q E4^3h | F4^4q D4^2q D4^2h | C4^1q D4^2q E4^3q F4^4q | G4^5q G4^5q G4^5h | G4^5q E4^3q E4^3h | F4^4q D4^2q D4^2h | C4^1q E4^3q G4^5q G4^5q | E4^3w",
     )
 }
 
+// Source: https://en.wikipedia.org/wiki/Wiegenlied_(Brahms) (E flat, moved to C)
 pub fn brahms() -> Score {
     Score::new(
         Clef::Treble,
-        "E4e E4e | G4h E4e E4e | G4h E4e G4e | C5h B4q | A4h F4q | E4h D4q | C4h.",
+        "E4^3e E4^3e | G4^5q. E4^3e E4^3q | G4^5q rq E4^1e G4^2e | C5^5q B4^4q. A4^3e | A4^3q G4^2q D4^1e E4^2e | F4^3q D4^1q D4^1e E4^2e | F4^3q rq D4^1e F4^3e | B4^5e A4^4e G4^2q B4^4q | C5^5h.",
     )
     .time(3, 4)
     .pickup(1.0)
@@ -77,7 +85,7 @@ pub fn brahms() -> Score {
 pub fn minuet() -> Score {
     Score::new(
         Clef::Treble,
-        "D5q G4e A4e B4e C5e | D5q G4q G4q | E5q C5e D5e E5e F#5e | G5q G4q G4q | C5q D5e C5e B4e A4e | B4q C5e B4e A4e G4e | F#4q G4e A4e B4e G4e | A4h.",
+        "D5^5q G4^1e A4^2e B4^3e C5^4e | D5^5q G4^1q G4^1q | E5^4q C5^1e D5^2e E5^3e F#5^4e | G5^5q G4^1q G4^1q | C5^4q D5^5e C5^4e B4^3e A4^2e | B4^3q C5^4e B4^3e A4^2e G4^1e | F#4^2q G4^1e A4^2e B4^3e G4^1e | A4^2h.",
     )
     .time(3, 4)
     .key(1)
@@ -90,33 +98,36 @@ pub fn greensleeves() -> Score {
     )
     .time(3, 4)
     .pickup(1.0)
-    .staff(Clef::Bass, "rq | A2h. | A2h. | G2h. | G2h. | C3h. | A2h. | E3h. | A2h.")
+    .staff(Clef::Bass, "rq | A2^4h. | A2^4h. | G2^5h. | G2^5h. | C3^2h. | A2^4h. | E3^1h. | A2^4h.")
 }
 
+// Source: https://en.wikipedia.org/wiki/Amazing_Grace (New Britain, Excell; G major, moved to C)
 pub fn amazing_grace() -> Score {
     Score::new(
         Clef::Treble,
-        "G4q | C5h E5e C5e | E5h D5q | C5h A4q | G4h G4q | C5h E5e C5e | E5h D5q | G5h. | G5h.",
+        "G4^1q | C5^3h E5^5e C5^3e | E5^5h D5^4q | C5^3h A4^2q | G4^1h G4^1q | C5^2h E5^3e C5^2e | E5^3h D5^2q | G5^5h E5^3q | G5^5q. E5^3e G5^5e E5^3e | C5^2h G4^1q | A4^2q. C5^4e C5^4e A4^2e | G4^1h G4^1q | C5^3h E5^5e C5^3e | E5^5h D5^4q | C5^3h.",
     )
     .time(3, 4)
     .pickup(1.0)
-    .staff(Clef::Bass, "rq | C3h. | C3h. | F3h. | C3h. | C3h. | C3h. | G3h. | G3h.")
+    .staff(Clef::Bass, "rq | C3^5h. | G3^1h. | F3^2h. | C3^5h. | C3^5h. | G3^1h. | C3^5h. | C3^5h. | C3^5h. | F3^2h. | C3^5h. | C3^5h. | G3^1h. | C3^5h.")
 }
 
 pub fn all_songs() -> Vec<Song> {
-    vec![
+    let mut songs = vec![
         Song { id: "mary", title: "Mary Had a Little Lamb", composer: "Traditional", blurb: "Three notes in a row, then a leap. A gentle first melody.", level: "Beginner", bpm: 92.0, score: mary() },
         Song { id: "twinkle", title: "Twinkle, Twinkle, Little Star", composer: "Traditional", blurb: "Your first fifth, played again and again.", level: "Beginner", bpm: 92.0, score: twinkle() },
         Song { id: "lightly", title: "Lightly Row", composer: "Traditional", blurb: "Steps and skips around middle C.", level: "Beginner", bpm: 92.0, score: lightly_row() },
         Song { id: "ode", title: "Ode to Joy", composer: "Beethoven", blurb: "Right hand melody with a simple left hand.", level: "Beginner", bpm: 96.0, score: ode_both() },
-        Song { id: "auclair", title: "Au Clair de la Lune", composer: "Traditional French", blurb: "A quiet tune that uses just five notes.", level: "Beginner", bpm: 88.0, score: au_clair() },
+        Song { id: "auclair", title: "Au Clair de la Lune", composer: "Traditional French", blurb: "A quiet tune whose middle part dips below middle C.", level: "Beginner", bpm: 88.0, score: au_clair() },
         Song { id: "jingle", title: "Jingle Bells (chorus)", composer: "James Lord Pierpont", blurb: "Repeated notes and a lively skip.", level: "Beginner", bpm: 108.0, score: jingle() },
         Song { id: "saints", title: "When the Saints Go Marching In", composer: "Traditional", blurb: "Starts with a rest. Count it!", level: "Beginner", bpm: 104.0, score: saints() },
         Song { id: "brahms", title: "Brahms' Lullaby (opening)", composer: "Johannes Brahms", blurb: "A rocking waltz that begins on a pickup.", level: "Elementary", bpm: 84.0, score: brahms() },
-        Song { id: "minuet", title: "Minuet in G (opening)", composer: "Christian Petzold", blurb: "A graceful dance in G major with one sharp.", level: "Elementary", bpm: 100.0, score: minuet() },
+        Song { id: "minuet", title: "Minuet in G (right hand alone)", composer: "Christian Petzold", blurb: "A graceful dance in G major with one sharp. Learn it here before adding the left hand.", level: "Intermediate", bpm: 100.0, score: minuet() },
         Song { id: "greensleeves", title: "Greensleeves (opening)", composer: "Traditional English", blurb: "A haunting tune in A minor with a bass line.", level: "Intermediate", bpm: 88.0, score: greensleeves() },
         Song { id: "grace", title: "Amazing Grace", composer: "Traditional hymn", blurb: "A hymn in C with a simple bass line.", level: "Intermediate", bpm: 76.0, score: amazing_grace() },
-    ]
+    ];
+    songs.extend(crate::songs_b::songs());
+    songs
 }
 
 /// Check that every staff fills its bars exactly. Returns a description of the first problem.
@@ -162,12 +173,21 @@ mod tests {
     }
 
     #[test]
+    fn saints_is_the_full_sixteen_bars() {
+        let m: Vec<u8> = saints().onsets().iter().map(|o| o.midis()[0]).collect();
+        // rises to G, falls to F, then the last line
+        assert_eq!(m[m.len() - 11..], [64, 67, 67, 65, 64, 65, 67, 64, 60, 62, 60][..]);
+    }
+
+    #[test]
     fn minuet_key_and_length() {
         let m = minuet();
         assert_eq!(m.key, 1);
         assert_eq!(m.total_beats(), 24.0);
         assert_eq!(mary().total_beats(), 32.0);
+        assert_eq!(saints().total_beats(), 64.0);
+        assert_eq!(lightly_row().total_beats(), 32.0);
         assert_eq!(amazing_grace().pickup, 1.0);
-        assert_eq!(amazing_grace().total_beats(), 25.0);
+        assert_eq!(amazing_grace().total_beats(), 43.0);
     }
 }

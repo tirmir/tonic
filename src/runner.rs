@@ -5,7 +5,7 @@ use crate::curriculum::*;
 use crate::input::{NoteEvt, Source};
 use crate::perf;
 use crate::music::{is_black, midi_name, midi_pc_name};
-use crate::score::{Clef, Score};
+use crate::score::{split_hands, Clef, HandChoice, HandOnset, Score};
 use crate::staff_view::{self, StaffOpts};
 use crate::waterfall::{self, WfData};
 use crate::theme::{self, caption, caption_col, pal, Pill, PillKind};
@@ -51,6 +51,8 @@ struct PlayState {
     /// The chord currently being assembled.
     cur: ChordRec,
     report: Option<perf::Report>,
+    /// The per-hand result of this play-through has been handed out.
+    recorded: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -149,6 +151,63 @@ fn song_events(sc: &Score, bpm: f32, sec: Option<Sec>, click: bool) -> Vec<(f64,
     ev
 }
 
+// ------------------------------------------------------------------ hands
+
+/// The first onset in `from..end` that the learner has to play, else `end`. Without a split
+/// (a step with no score) every onset is the learner's.
+fn next_yours(split: &[HandOnset], from: usize, end: usize) -> usize {
+    (from..end).find(|&i| split.get(i).map(|o| !o.yours.is_empty()).unwrap_or(true)).unwrap_or(end)
+}
+
+/// The app's notes of onsets `from..to`, timed from `base` (a beat) plus `offset` beats.
+fn backing_events(split: &[HandOnset], from: usize, to: usize, base: f32, offset: f32, bpm: f32) -> Vec<(f64, Action)> {
+    let spb = 60.0 / bpm as f64;
+    let mut ev = Vec::new();
+    for o in split.iter().take(to).skip(from) {
+        let t = (o.start - base + offset) as f64 * spb;
+        for n in &o.app {
+            ev.push((t, Action::On(n.midi, 0.55)));
+            ev.push((t + n.beats as f64 * spb * 0.93, Action::Off(n.midi)));
+        }
+    }
+    ev
+}
+
+/// What the app plays when the learner starts onset `idx`: its notes there and up to the
+/// learner's next onset, never further. At the end of a loop the start of the next pass is
+/// appended, so a rest at the top of the loop is filled too.
+fn follow_events(split: &[HandOnset], idx: usize, sec: Option<Sec>, bpm: f32) -> Vec<(f64, Action)> {
+    let end = sec.map(|s| s.end).unwrap_or(split.len()).min(split.len());
+    let Some(here) = split.get(idx) else { return vec![] };
+    let next = next_yours(split, idx + 1, end);
+    let mut ev = backing_events(split, idx, next, here.start, 0.0, bpm);
+    if let Some(s) = sec {
+        if next == end {
+            let first = next_yours(split, s.first, end);
+            ev.extend(backing_events(split, s.first, first, s.start, s.start + s.len - here.start, bpm));
+        }
+    }
+    ev
+}
+
+/// Is `midi` one of the app's notes the learner may be doubling while due to play onset `idx`?
+fn app_note_near(split: &[HandOnset], idx: usize, sec: Option<Sec>, midi: u8) -> bool {
+    let (first, end) = sec.map(|s| (s.first, s.end)).unwrap_or((0, split.len()));
+    let end = end.min(split.len());
+    let Some(here) = split.get(idx) else { return false };
+    let has = |o: &HandOnset| o.app.iter().any(|n| n.midi == midi);
+    let prev = (first..idx).rev().find(|&i| !split[i].yours.is_empty());
+    let since = prev.map(|i| split[i].start).unwrap_or(f32::MIN);
+    // sounding at any time between the learner's previous note and this one
+    let sounding = split[..=idx].iter().any(|o| o.app.iter().any(|n| n.midi == midi && o.start + n.beats > since + 0.001 && o.start <= here.start + 0.001));
+    // at the top of a loop, the tail of the pass before
+    let tail = sec.is_some() && prev.is_none() && {
+        let last = (first..end).rev().find(|&i| !split[i].yours.is_empty()).unwrap_or(first);
+        split[last..end].iter().any(has)
+    };
+    sounding || tail
+}
+
 /// What the sight-reading bar shows and asks for.
 #[derive(Clone)]
 pub struct SightInfo {
@@ -191,6 +250,16 @@ enum StepState {
     Rhythm(RhythmState),
 }
 
+impl Runner {
+    /// Notes, timing and dynamics of the finished play step.
+    pub fn perf_report(&self) -> Option<&perf::Report> {
+        match &self.st {
+            StepState::Play(s) => s.report.as_ref(),
+            _ => None,
+        }
+    }
+}
+
 pub struct Runner {
     pub kind: RunKind,
     pub caption: String,
@@ -224,6 +293,19 @@ pub struct Runner {
     listen: Option<ListenClock>,
     pub passes: u32,
     pub last_pass: Option<(u32, u32)>,
+    // ---- hands-separate practice and fingering
+    /// The chosen hand; only steps with two hands honour it (see `hand`).
+    hands: HandChoice,
+    /// Do not sound the app's hand.
+    mute_app: bool,
+    /// The app's notes before the learner's first one are still to be played.
+    pending_lead: bool,
+    /// The running sequence is accompaniment rather than LISTEN.
+    backing: bool,
+    /// Show finger numbers (the persisted FINGERS setting; the app copies it in and out).
+    pub fingers: bool,
+    /// Set when a two-hand song is finished: (song id, hand, score) for the app to record.
+    pub hand_result: Option<(String, HandChoice, u32)>,
 }
 
 // ------------------------------------------------------------------ helpers
@@ -324,9 +406,10 @@ fn signed_secs(at: Instant, base: Instant) -> f64 {
     }
 }
 
-/// Score a finished play-through (see `perf`).
-fn make_report(step: &PlayStep, st: &PlayState, run: Option<&TimedRun>) -> Option<perf::Report> {
-    if !timeable(step) {
+/// Score a finished play-through (see `perf`): only the onsets the learner played.
+fn make_report(step: &PlayStep, st: &PlayState, run: Option<&TimedRun>, split: &[HandOnset]) -> Option<perf::Report> {
+    let yours = |i: usize| split.get(i).map(|o| !o.yours.is_empty()).unwrap_or(true);
+    if !timeable(step) || (0..step.targets.len()).filter(|&i| yours(i)).count() < 3 {
         return None;
     }
     let sc = step.score.as_ref()?;
@@ -338,6 +421,7 @@ fn make_report(step: &PlayStep, st: &PlayState, run: Option<&TimedRun>) -> Optio
     let notes: Vec<perf::Played> = onsets
         .iter()
         .enumerate()
+        .filter(|(i, _)| yours(*i))
         .map(|(i, o)| {
             let r = st.rec.get(i).and_then(|x| x.as_ref());
             perf::Played { start: o.start, t: r.map(|r| signed_secs(r.at, base)), vel: r.and_then(|r| r.vel), wrongs: r.map(|r| r.wrongs).unwrap_or(0), hit: st.results.get(i).copied().flatten() == Some(true) }
@@ -345,6 +429,14 @@ fn make_report(step: &PlayStep, st: &PlayState, run: Option<&TimedRun>) -> Optio
         .collect();
     let ctx = perf::Ctx { bpm, mode, bar_len: sc.time.map(|_| sc.bar_len()), pickup: sc.pickup, target: step.dynamic };
     Some(perf::evaluate(&ctx, &notes))
+}
+
+fn hand_name(h: HandChoice) -> &'static str {
+    match h {
+        HandChoice::Both => "BOTH HANDS",
+        HandChoice::Right => "RIGHT HAND",
+        HandChoice::Left => "LEFT HAND",
+    }
 }
 
 fn play_button(ui: &mut Ui, playing: bool, label: &str) -> bool {
@@ -383,6 +475,12 @@ impl Runner {
             listen: None,
             passes: 0,
             last_pass: None,
+            hands: HandChoice::Both,
+            mute_app: false,
+            pending_lead: false,
+            backing: false,
+            fingers: true,
+            hand_result: None,
         };
         r.begin_step();
         r
@@ -445,6 +543,69 @@ impl Runner {
             }
             Step::Rhythm(_) => StepState::Rhythm(RhythmState::default()),
         };
+        if matches!(self.st, StepState::Play(_)) {
+            self.reset_play();
+        }
+    }
+
+    fn play_step(&self) -> Option<&PlayStep> {
+        match &self.lesson.steps[self.step] {
+            Step::Play(p) => Some(p),
+            _ => None,
+        }
+    }
+
+    /// Does the current step have two hands that can be practised separately?
+    pub fn two_handed(&self) -> bool {
+        self.play_step().and_then(|p| p.score.as_ref()).map(|s| s.two_handed()).unwrap_or(false)
+    }
+
+    /// The hand the learner is playing in the current step.
+    pub fn hand(&self) -> HandChoice {
+        if self.two_handed() {
+            self.hands
+        } else {
+            HandChoice::Both
+        }
+    }
+
+    /// The current step's score divided between learner and app (empty without a score).
+    fn split(&self) -> Vec<HandOnset> {
+        self.play_step().and_then(|p| p.score.as_ref()).map(|s| split_hands(s, self.hand())).unwrap_or_default()
+    }
+
+    /// Choose which hand to practise; the step starts over.
+    pub fn set_hands(&mut self, hands: HandChoice, audio: &Audio) {
+        audio.stop();
+        self.listen = None;
+        self.run = None;
+        self.hands = hands;
+        self.reset_play();
+    }
+
+    fn sound_backing(&mut self, events: Vec<(f64, Action)>, audio: &Audio) {
+        if events.is_empty() {
+            return;
+        }
+        self.listen = None;
+        self.backing = true;
+        audio.back_up(events);
+    }
+
+    /// Play what the app has before the learner's first note.
+    fn lead_in(&mut self, audio: &Audio) {
+        if !std::mem::take(&mut self.pending_lead) || self.mute_app || self.run.is_some() || self.in_time {
+            return;
+        }
+        let split = self.split();
+        let sec = self.sec();
+        let (first, end, base) = match sec {
+            Some(s) => (s.first, s.end, s.start),
+            None => (0, split.len(), 0.0),
+        };
+        let to = next_yours(&split, first, end.min(split.len()));
+        let ev = backing_events(&split, first, to, base, 0.0, self.tempo);
+        self.sound_backing(ev, audio);
     }
 
     pub fn goto(&mut self, step: usize) {
@@ -536,28 +697,40 @@ impl Runner {
                 continue;
             }
             match &self.st {
-                StepState::Play(_) if !e.is_tap() => self.play_note(e),
+                StepState::Play(_) if !e.is_tap() => {
+                    let listening = self.listen.is_some() && !self.backing && audio.seq_active();
+                    let ev = self.play_note(e);
+                    if !listening {
+                        self.sound_backing(ev, audio);
+                    }
+                }
                 StepState::Rhythm(_) => self.rhythm_tap(e.at, e.is_tap(), audio),
                 _ => {}
             }
         }
     }
 
-    fn play_note(&mut self, e: &NoteEvt) {
+    /// Judge a key press; returns what the app should play along with it (wait mode, one hand).
+    fn play_note(&mut self, e: &NoteEvt) -> Vec<(f64, Action)> {
         let midi = e.midi;
-        let Step::Play(step) = &self.lesson.steps[self.step] else { return };
-        let StepState::Play(st) = &mut self.st else { return };
+        let split = self.split();
+        let hand = self.hand();
+        let none = Vec::new();
+        let mut backing = Vec::new();
+        let flats = self.prefer_flats();
+        let Step::Play(step) = &self.lesson.steps[self.step] else { return none };
+        let StepState::Play(st) = &mut self.st else { return none };
         if st.done {
-            return;
+            return none;
         }
         if self.in_time && timeable(step) && self.run.is_none() {
             st.feedback = Some(("Press START for the count-in, or switch IN TIME off.".to_string(), false));
-            return;
+            return none;
         }
         let sec = if matches!(self.kind, RunKind::Song(_)) { step.score.as_ref().and_then(|sc| section_of(sc, self.ab)) } else { None };
         if let Some(s) = sec {
-            if self.run.is_some() && st.idx >= s.end {
-                return; // section finished early: wait for the next pass
+            if st.idx >= s.end {
+                return none; // section finished, or this hand rests in it: wait
             }
         }
         if step.any_key {
@@ -567,15 +740,21 @@ impl Runner {
                 st.done = true;
                 self.results[self.step] = Some(true);
             }
-            return;
+            return none;
         }
-        let target = &step.targets[st.idx];
-        let flats = step.score.as_ref().map(|s| s.key < 0).unwrap_or(false);
+        let Some(all) = step.targets.get(st.idx) else { return none };
+        let target: Vec<u8> = match split.get(st.idx) {
+            Some(o) if hand != HandChoice::Both => o.midis(),
+            _ => all.clone(),
+        };
         let pos = target.iter().position(|&t| t == midi || (step.any_octave && t % 12 == midi % 12));
         let now = Instant::now();
         match pos {
             Some(p) => {
                 if st.cur.first.is_none() {
+                    if hand != HandChoice::Both && !self.mute_app && self.run.is_none() {
+                        backing = follow_events(&split, st.idx, sec, self.tempo);
+                    }
                     st.cur.first = Some(e.at);
                     st.cur.midi = true;
                     st.cur.vels.clear();
@@ -598,7 +777,7 @@ impl Runner {
                         *slot = Some(OnsetRec { at: st.cur.first.unwrap_or(e.at), vel, wrongs: st.wrongs_here });
                     }
                     st.cur = ChordRec::default();
-                    st.idx += 1;
+                    st.idx = next_yours(&split, st.idx + 1, sec.map(|s| s.end).unwrap_or(step.targets.len()));
                     st.hits.clear();
                     st.wrongs_here = 0;
                     st.feedback = Some(("✓".to_string(), true));
@@ -607,14 +786,15 @@ impl Runner {
                             if self.run.is_none() {
                                 let hits = st.results[s.first..s.end].iter().filter(|r| **r == Some(true)).count() as u32;
                                 self.passes += 1;
-                                self.last_pass = Some((hits, (s.end - s.first) as u32));
+                                let total = (s.first..s.end).filter(|&i| split.get(i).map(|o| !o.yours.is_empty()).unwrap_or(true)).count() as u32;
+                                self.last_pass = Some((hits, total));
                                 for i in s.first..s.end {
                                     st.results[i] = None;
                                     st.rec[i] = None;
                                 }
-                                st.idx = s.first;
+                                st.idx = next_yours(&split, s.first, s.end);
                                 st.total_wrongs = 0;
-                                st.feedback = Some((format!("Loop {} done: {}/{} first try. Again!", self.passes, hits, s.end - s.first), true));
+                                st.feedback = Some((format!("Loop {} done: {}/{} first try. Again!", self.passes, hits, total), true));
                             } else {
                                 st.feedback = Some(("Section done. The next pass starts on the beat.".to_string(), true));
                             }
@@ -622,12 +802,14 @@ impl Runner {
                     } else if st.idx >= step.targets.len() {
                         st.done = true;
                         self.results[self.step] = Some(st.total_wrongs == 0);
-                        st.report = make_report(step, st, self.run.as_ref());
+                        st.report = make_report(step, st, self.run.as_ref(), &split);
                     }
                 } else {
                     st.feedback = Some(("✓ now the rest of the chord".to_string(), true));
                 }
             }
+            // doubling the app's hand is not a mistake
+            None if hand != HandChoice::Both && app_note_near(&split, st.idx, sec, midi) => {}
             None => {
                 st.wrongs_here += 1;
                 st.total_wrongs += 1;
@@ -643,6 +825,7 @@ impl Runner {
                 }
             }
         }
+        backing
     }
 
     fn rhythm_tap(&mut self, at: Instant, is_space: bool, audio: &Audio) {
@@ -722,6 +905,8 @@ impl Runner {
         if finish {
             self.finish_rhythm();
         }
+        let split = self.split();
+        let yours = |i: usize| split.get(i).map(|o| !o.yours.is_empty()).unwrap_or(true);
         // "in time" runs do not wait: a note not played by its beat (plus a grace) counts as missed
         if let (Step::Play(step), StepState::Play(st), Some(run)) = (&self.lesson.steps[self.step], &mut self.st, &mut self.run) {
             if !st.done {
@@ -741,22 +926,23 @@ impl Runner {
                             let now_pass = (el / pass_secs).floor() as u32;
                             if now_pass > run.pass {
                                 // the pass is over: whatever was not played counts as missed, then start afresh
-                                for i in st.idx..end {
+                                for i in (st.idx..end).filter(|&i| yours(i)) {
                                     st.results[i] = Some(false);
                                 }
                                 let hits = st.results[first..end].iter().filter(|r| **r == Some(true)).count() as u32;
                                 self.passes += 1;
-                                self.last_pass = Some((hits, (end - first) as u32));
+                                let total = (first..end).filter(|&i| yours(i)).count() as u32;
+                                self.last_pass = Some((hits, total));
                                 for i in first..end {
                                     st.results[i] = None;
                                     st.rec[i] = None;
                                 }
-                                st.idx = first;
+                                st.idx = next_yours(&split, first, end);
                                 st.hits.clear();
                                 st.cur = ChordRec::default();
                                 st.wrongs_here = 0;
                                 st.total_wrongs = 0;
-                                st.feedback = Some((format!("Pass {}: {}/{} first try. Again!", self.passes, hits, end - first), true));
+                                st.feedback = Some((format!("Pass {}: {}/{} first try. Again!", self.passes, hits, total), true));
                                 run.pass = now_pass;
                             }
                         }
@@ -766,7 +952,7 @@ impl Runner {
                     while st.idx < end && rel > (on[st.idx].start - base) as f64 * spb + 0.6 * spb + 0.12 {
                         st.results[st.idx] = Some(false);
                         st.total_wrongs += 1;
-                        st.idx += 1;
+                        st.idx = next_yours(&split, st.idx + 1, end);
                         st.hits.clear();
                         st.cur = ChordRec::default();
                         st.wrongs_here = 0;
@@ -778,12 +964,34 @@ impl Runner {
                     if run.sec.is_none() && st.idx >= n {
                         st.done = true;
                         self.results[self.step] = Some(st.total_wrongs == 0);
-                        st.report = make_report(step, st, Some(&*run));
+                        st.report = make_report(step, st, Some(&*run), &split);
                     }
                 }
             }
         }
         let _ = audio;
+        self.note_hand_result(&split);
+    }
+
+    /// Once a song is played through, pass its result on to be recorded. A one-hand song
+    /// counts as played with both.
+    fn note_hand_result(&mut self, split: &[HandOnset]) {
+        let RunKind::Song(id) = &self.kind else { return };
+        let hand = self.hand();
+        let StepState::Play(st) = &mut self.st else { return };
+        if !st.done || st.recorded {
+            return;
+        }
+        st.recorded = true;
+        let mine: Vec<usize> = (0..split.len()).filter(|&i| !split[i].yours.is_empty()).collect();
+        let played = mine.iter().filter(|&&i| st.rec.get(i).map(|r| r.is_some()).unwrap_or(false)).count();
+        // an in-time run that was mostly missed is not a completion
+        if mine.is_empty() || played * 2 < mine.len() {
+            return;
+        }
+        let first_try = mine.iter().filter(|&&i| st.results.get(i).copied().flatten() == Some(true)).count();
+        let score = st.report.as_ref().map(|r| r.overall()).unwrap_or((first_try * 100 / mine.len()) as u32);
+        self.hand_result = Some((id.clone(), hand, score));
     }
 
     // ---------------------------------------------------------- dock info
@@ -797,9 +1005,12 @@ impl Runner {
                 if st.done || p.any_key || !(p.hints || st.revealed) || st.idx >= p.targets.len() {
                     return (vec![], vec![]);
                 }
-                let t = &p.targets[st.idx];
+                let t = match self.split().get(st.idx) {
+                    Some(o) if self.hand() != HandChoice::Both => o.midis(),
+                    _ => p.targets[st.idx].clone(),
+                };
                 let mut v = Vec::new();
-                for &n in t {
+                for &n in &t {
                     if p.any_octave {
                         for m in view_lo..=view_hi {
                             if m % 12 == n % 12 {
@@ -813,6 +1024,18 @@ impl Runner {
                 (vec![], v)
             }
             _ => (vec![], vec![]),
+        }
+    }
+
+    /// Finger numbers for the keys that `dock_marks` hints: (midi, finger).
+    pub fn dock_fingers(&self) -> Vec<(u8, u8)> {
+        let (Step::Play(p), StepState::Play(st)) = (&self.lesson.steps[self.step], &self.st) else { return vec![] };
+        if !self.fingers || st.done || p.any_key || !(p.hints || st.revealed) || st.idx >= p.targets.len() {
+            return vec![];
+        }
+        match self.split().get(st.idx) {
+            Some(o) => o.yours.iter().filter(|n| n.finger > 0).map(|n| (n.midi, n.finger)).collect(),
+            None => p.fingers.get(st.idx).cloned().unwrap_or_default(),
         }
     }
 
@@ -839,11 +1062,7 @@ impl Runner {
     }
 
     pub fn prefer_flats(&self) -> bool {
-        match self.cur() {
-            Step::Info(i) => i.score.as_ref().map(|s| s.key < 0).unwrap_or(false),
-            Step::Play(p) => p.score.as_ref().map(|s| s.key < 0).unwrap_or(false),
-            _ => false,
-        }
+        self.cur().prefers_flats()
     }
 
     // ---------------------------------------------------------- UI
@@ -924,6 +1143,7 @@ impl Runner {
 
     pub fn body(&mut self, ui: &mut Ui, audio: &Audio, names: bool) {
         self.tick(audio);
+        self.lead_in(audio);
         if self.pending_autoplay {
             self.pending_autoplay = false;
             if let Step::Quiz(q) = self.cur() {
@@ -958,7 +1178,7 @@ impl Runner {
     fn show_score(&self, ui: &mut Ui, score: &Score, audio: &Audio, sid: &str, labels: bool, hl: Option<usize>, results: &[Option<bool>]) {
         let hl = hl.or_else(|| audio.seq_index());
         theme::card(ui, |ui| {
-            let opts = StaffOpts::new(sid).ls(if score.staves.len() > 1 { 10.0 } else { 11.0 }).highlight(hl).results(results).labels(labels);
+            let opts = StaffOpts::new(sid).ls(if score.staves.len() > 1 { 10.0 } else { 11.0 }).highlight(hl).results(results).labels(labels).fingers(self.fingers);
             staff_view::show(ui, score, &opts);
         });
     }
@@ -1119,9 +1339,10 @@ impl Runner {
                 (false, true) => 10.0,
                 (false, false) => 11.0,
             };
+            let dim = self.hand().app_staff();
             let clicked = theme::card(ui, |ui| {
                 let fb = if is_song { self.follow_beat(audio) } else { None };
-                let opts = StaffOpts::new(sid).ls(ls).highlight(hl).results(&results).labels(p.labels).loop_span(span).pick(is_song).follow_beat(fb);
+                let opts = StaffOpts::new(sid).ls(ls).highlight(hl).results(&results).labels(p.labels).loop_span(span).pick(is_song).follow_beat(fb).fingers(self.fingers).dim_staff(dim);
                 staff_view::show(ui, sc, &opts)
             })
             .inner;
@@ -1131,15 +1352,18 @@ impl Runner {
             }
             ui.add_space(6.0);
         }
-        // progress dots
-        let n = p.targets.len();
+        // progress dots, one per note the learner has to play
+        let split = self.split();
+        let mine: Vec<usize> = (0..p.targets.len()).filter(|&i| split.get(i).map(|o| !o.yours.is_empty()).unwrap_or(true)).collect();
+        let n = mine.len();
         let dot_w = if n > 40 { 7.0 } else { 14.0 };
         let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 16.0), Sense::hover());
         let max_per = ((rect.width() / dot_w) as usize).max(1);
         let shown = n.min(max_per);
         for i in 0..shown {
             let c = Pos2::new(rect.left() + 6.0 + i as f32 * dot_w, rect.center().y);
-            let st = if i < idx || done { theme::DotState::Done } else if i == idx { theme::DotState::Next } else { theme::DotState::Todo };
+            let k = mine[i];
+            let st = if k < idx || done { theme::DotState::Done } else if k == idx { theme::DotState::Next } else { theme::DotState::Todo };
             theme::status_dot(ui.painter(), c, st, if dot_w < 10.0 { 2.5 } else { 4.0 });
         }
         ui.add_space(8.0);
@@ -1150,6 +1374,8 @@ impl Runner {
             (None, _) if running => ("Play along with the click. It will not wait for you.".to_string(), true),
             (None, _) => (if p.any_key { "Press any key.".to_string() } else if p.hints || revealed { "Follow the glowing key.".to_string() } else { "Read it and play it.".to_string() }, true),
         };
+        let resting = !done && idx >= p.targets.len().min(self.sec().map(|s| s.end).unwrap_or(usize::MAX)) && self.hand() != HandChoice::Both && self.sec().is_some() && self.run.is_none();
+        let (msg, ok) = if resting { ("This hand rests in these bars. Pick other bars or clear the loop.".to_string(), false) } else { (msg, ok) };
         let col = if ok { pal.text } else { pal.accent };
         ui.horizontal(|ui| {
             let (r, _) = ui.allocate_exact_size(Vec2::new(10.0, 18.0), Sense::hover());
@@ -1159,14 +1385,17 @@ impl Runner {
         if done {
             if let Some(rep) = &report {
                 ui.add_space(8.0);
-                crate::perf_ui::card(ui, rep);
+                let hand = self.two_handed().then(|| hand_name(self.hand()));
+                crate::perf_ui::card(ui, rep, hand);
                 ui.add_space(4.0);
             }
         }
         ui.add_space(6.0);
         ui.horizontal(|ui| {
-            if play_button(ui, audio.seq_active(), "LISTEN") {
-                if audio.seq_active() {
+            let listening = audio.seq_active() && !self.backing;
+            if play_button(ui, listening, "LISTEN") {
+                self.backing = false;
+                if listening {
                     audio.stop();
                 } else if let (true, Some(sc)) = (is_song, &p.score) {
                     self.listen_song(sc, audio);
@@ -1193,7 +1422,42 @@ impl Runner {
                 ui.label(caption("TEMPO"));
                 ui.add(egui::Slider::new(&mut self.tempo, 40.0..=160.0).show_value(true).suffix(" bpm"));
             }
+            let fingered = p.score.as_ref().map(|s| s.has_fingers()).unwrap_or(false) || p.fingers.iter().any(|f| !f.is_empty());
+            if (is_song || fingered) && Pill::new("FINGERS").small().selected(self.fingers).show(ui).on_hover_text("Finger numbers: 1 is the thumb, 5 the little finger").clicked() {
+                self.fingers = !self.fingers;
+            }
         });
+        if self.two_handed() {
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.label(caption("HANDS"));
+                for h in HandChoice::ALL {
+                    if Pill::new(h.label()).small().selected(self.hands == h).show(ui).clicked() && self.hands != h {
+                        self.set_hands(h, audio);
+                    }
+                }
+                let app = match self.hands {
+                    HandChoice::Both => None,
+                    HandChoice::Right => Some("LEFT"),
+                    HandChoice::Left => Some("RIGHT"),
+                };
+                if let Some(app) = app {
+                    ui.add_space(12.0);
+                    if Pill::new(&format!("MUTE {} HAND", app)).small().selected(self.mute_app).show(ui).clicked() {
+                        audio.stop();
+                        self.mute_app = !self.mute_app;
+                        if self.run.is_some() {
+                            self.run = None;
+                            self.reset_play();
+                        } else {
+                            self.pending_lead = !self.mute_app && idx == mine.first().copied().unwrap_or(0);
+                        }
+                    }
+                    ui.add_space(4.0);
+                    ui.label(caption(&if self.mute_app { format!("THE {} HAND IS SILENT", app) } else { format!("TONIC PLAYS THE {} HAND WITH YOU", app) }));
+                }
+            });
+        }
         if is_song {
             self.song_tools(ui, p, audio);
         }
@@ -1228,14 +1492,15 @@ impl Runner {
 
     fn reset_play(&mut self) {
         let sec = self.sec();
+        let split = self.split();
+        self.pending_lead = self.hand() != HandChoice::Both;
         self.passes = 0;
         self.last_pass = None;
         if let StepState::Play(s) = &mut self.st {
             let n = s.results.len();
             *s = PlayState { results: vec![None; n], rec: vec![None; n], ..Default::default() };
-            if let Some(sec) = sec {
-                s.idx = sec.first;
-            }
+            let (from, end) = sec.map(|s| (s.first, s.end)).unwrap_or((0, n));
+            s.idx = next_yours(&split, from, end);
         }
     }
 
@@ -1286,6 +1551,7 @@ impl Runner {
 
     fn listen_song(&mut self, sc: &Score, audio: &Audio) {
         let sec = section_of(sc, self.ab);
+        self.backing = false;
         audio.play_events(song_events(sc, self.tempo, sec, self.click));
         self.listen = Some(ListenClock { t0: Instant::now(), beat0: sec.map(|s| s.start).unwrap_or(0.0), bpm: self.tempo, loop_len: sec.map(|s| s.len) });
     }
@@ -1396,7 +1662,8 @@ impl Runner {
             (ctx.animate_value_with_time(id, target, 0.2), if st.done { None } else { Some(st.idx) })
         };
         let _ = sec;
-        Some(WfData { notes: waterfall::notes_of(sc), spans: waterfall::bar_spans(sc), lo, hi, pos, cur, looped: self.ab, pending: self.ab_pending.is_some(), height })
+        let dim_hand = self.hand().app_staff().map(|s| s as u8);
+        Some(WfData { notes: waterfall::notes_of(sc), spans: waterfall::bar_spans(sc), lo, hi, pos, cur, looped: self.ab, pending: self.ab_pending.is_some(), height, fingers: self.fingers, dim_hand })
     }
 
     /// Put a song into a practice state for snapshots: waterfall on, A-B loop set, `idx` notes in.
@@ -1415,6 +1682,24 @@ impl Runner {
                 }
             }
             st.idx = idx;
+            st.feedback = Some(("✓".to_string(), true));
+        }
+    }
+
+    /// Snapshot helper: one hand, waterfall on, `notes` of the learner's notes already played.
+    pub fn snapshot_hand(&mut self, hand: HandChoice, notes: usize) {
+        self.wf = true;
+        self.hands = hand;
+        self.reset_play();
+        self.pending_lead = false;
+        let split = self.split();
+        if let StepState::Play(st) = &mut self.st {
+            for _ in 0..notes {
+                if let Some(r) = st.results.get_mut(st.idx) {
+                    *r = Some(true);
+                }
+                st.idx = next_yours(&split, st.idx + 1, split.len());
+            }
             st.feedback = Some(("✓".to_string(), true));
         }
     }
@@ -1453,9 +1738,24 @@ impl Runner {
                 ev.push((count_in + total * spb + 0.3, Action::End));
             }
         }
+        let split = self.split();
+        if self.hand() != HandChoice::Both && !self.mute_app {
+            let (from, to, base, passes, len) = match sec {
+                Some(s) => (s.first, s.end, s.start, ((600.0 / (s.len as f64 * spb).max(0.5)) as u32).clamp(2, 40), s.len),
+                None => (0, split.len(), 0.0, 1, 0.0),
+            };
+            for pass in 0..passes {
+                let offset = (count_in / spb) as f32 + pass as f32 * len;
+                ev.extend(backing_events(&split, from, to, base, offset, bpm));
+            }
+            // the sequence must outlast the app's last note
+            ev.retain(|e| !matches!(e.1, Action::End));
+        }
+        self.backing = false;
         audio.play_events(ev);
         self.listen = None;
         self.reset_play();
+        self.pending_lead = false;
         self.run = Some(TimedRun { t0: Instant::now(), count_in, bpm, sec, pass: 0 });
     }
 
@@ -1622,6 +1922,10 @@ impl Runner {
             let (rect, _) = ui.allocate_exact_size(Vec2::new(theme::dot_width("DONE", cell), theme::dot_height(cell)), Sense::hover());
             theme::dot_text(ui.painter(), rect.min, "DONE", cell, p.text, Some(p.line));
             ui.add_space(28.0);
+            if self.two_handed() {
+                ui.label(caption_col(hand_name(self.hand()), p.accent));
+                ui.add_space(10.0);
+            }
             ui.label(caption("FIRST-TRY ACCURACY"));
             let acc = format!("{}%", self.accuracy());
             let cell2 = 8.0;
@@ -1655,4 +1959,135 @@ impl Runner {
 #[allow(dead_code)]
 fn unused(_: bool) -> bool {
     is_black(60) && !midi_name(60, false).is_empty()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::input::NoteEvt;
+
+    fn press(midi: u8) -> NoteEvt {
+        NoteEvt { midi, down: true, vel: 0.6, at: Instant::now(), src: Source::Midi }
+    }
+
+    fn runner(score: Score) -> Runner {
+        let st = play_score("t", "t", score);
+        Runner::new(RunKind::Song("t".into()), String::new(), 0, Lesson { id: "t".into(), title: "t".into(), minutes: 1, steps: vec![st] })
+    }
+
+    fn idx(r: &Runner) -> usize {
+        match &r.st {
+            StepState::Play(s) => s.idx,
+            _ => panic!(),
+        }
+    }
+
+    fn set(r: &mut Runner, h: HandChoice) {
+        r.hands = h;
+        r.reset_play();
+    }
+
+    fn ons(ev: &[(f64, Action)]) -> Vec<(f64, u8)> {
+        ev.iter().filter_map(|(t, a)| if let Action::On(m, _) = a { Some((*t, *m)) } else { None }).collect()
+    }
+
+    /// Right hand rests in bar 2, left hand enters after a beat.
+    fn piece() -> Score {
+        Score::new(Clef::Treble, "C4q D4q E4q F4q | rw | G4w").staff(Clef::Bass, "rq C3q D3h | E3q F3q G3h | C3w")
+    }
+
+    #[test]
+    fn one_hand_waits_only_for_its_notes_and_is_accompanied() {
+        let mut r = runner(piece());
+        set(&mut r, HandChoice::Right);
+        assert_eq!(idx(&r), 0);
+        assert!(r.play_note(&press(60)).is_empty(), "nothing for the app on beat 1");
+        assert_eq!(ons(&r.play_note(&press(62))), [(0.0, 48)]);
+        r.tempo = 60.0;
+        assert_eq!(ons(&r.play_note(&press(64))), [(0.0, 50)]);
+        // the last note before the rest: the app plays through the right hand's silent bar, no further
+        let fill = r.play_note(&press(65));
+        assert_eq!(ons(&fill), [(1.0, 52), (2.0, 53), (3.0, 55)]);
+        assert_eq!(r.split()[idx(&r)].midis(), vec![67], "skipped the rest");
+        assert_eq!(ons(&r.play_note(&press(67))), [(0.0, 48)]);
+        let StepState::Play(st) = &r.st else { panic!() };
+        assert!(st.done);
+        assert_eq!(st.total_wrongs, 0);
+        assert_eq!(st.report.as_ref().unwrap().notes, 100);
+        r.tick_result();
+        assert_eq!(r.hand_result, Some(("t".into(), HandChoice::Right, r.hand_result.as_ref().unwrap().2)));
+    }
+
+    impl Runner {
+        fn tick_result(&mut self) {
+            let split = self.split();
+            self.note_hand_result(&split);
+        }
+    }
+
+    #[test]
+    fn the_apps_notes_are_not_mistakes_and_not_scored() {
+        let mut r = runner(piece());
+        set(&mut r, HandChoice::Right);
+        r.play_note(&press(60));
+        r.play_note(&press(48)); // the app's C3, due with the next note
+        r.play_note(&press(62));
+        r.play_note(&press(48));
+        r.play_note(&press(30)); // a real mistake
+        let StepState::Play(st) = &r.st else { panic!() };
+        assert_eq!((st.idx, st.total_wrongs), (2, 1));
+        // left hand: starts after its own rest, and only its notes move it on
+        set(&mut r, HandChoice::Left);
+        assert_eq!(r.split()[idx(&r)].midis(), vec![48]);
+        for m in [48, 50, 52, 53, 55, 48] {
+            r.play_note(&press(m));
+        }
+        let StepState::Play(st) = &r.st else { panic!() };
+        assert!(st.done && st.total_wrongs == 0);
+        assert!(st.results.iter().enumerate().all(|(i, x)| x.is_none() != !r.split()[i].yours.is_empty()));
+    }
+
+    #[test]
+    fn intro_before_the_first_note_is_the_apps_to_play() {
+        let split = split_hands(&piece(), HandChoice::Left);
+        assert_eq!(ons(&backing_events(&split, 0, next_yours(&split, 0, split.len()), 0.0, 0.0, 60.0)), [(0.0, 60)]);
+    }
+
+    #[test]
+    fn loops_with_one_hand_wrap_and_rests_do_not_stall() {
+        let mut r = runner(piece());
+        r.hands = HandChoice::Right;
+        r.ab = Some((0, 1));
+        r.reset_play();
+        for m in [60, 62, 64] {
+            r.play_note(&press(m));
+        }
+        // end of the loop: the rest of the section, then on to the next pass
+        let ev = r.play_note(&press(65));
+        assert_eq!(ons(&ev).iter().map(|x| x.1).collect::<Vec<_>>(), [52, 53, 55]);
+        assert_eq!((idx(&r), r.passes, r.last_pass), (0, 1, Some((4, 4))));
+        // a loop made of this hand's rest bar asks for nothing and does not crash
+        r.ab = Some((1, 1));
+        r.reset_play();
+        assert_eq!(idx(&r), r.sec().unwrap().end);
+        assert!(r.play_note(&press(60)).is_empty());
+        r.hands = HandChoice::Left;
+        r.reset_play();
+        assert_eq!(r.split()[idx(&r)].midis(), vec![52]);
+    }
+
+    #[test]
+    fn both_hands_and_single_staff_are_unchanged() {
+        let mut r = runner(piece());
+        assert!(r.play_note(&press(60)).is_empty());
+        assert_eq!(idx(&r), 1);
+        r.play_note(&press(62));
+        assert_eq!(idx(&r), 1, "still waits for the chord");
+        let mut one = runner(Score::new(Clef::Treble, "C4^1q D4^2q"));
+        set(&mut one, HandChoice::Left);
+        assert_eq!(one.hand(), HandChoice::Both);
+        assert_eq!(one.dock_fingers(), vec![(60, 1)]);
+        one.fingers = false;
+        assert!(one.dock_fingers().is_empty());
+    }
 }

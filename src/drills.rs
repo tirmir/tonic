@@ -132,9 +132,11 @@ pub fn scale_step(root: SpelledNote) -> Step {
     let tg: Vec<Vec<u8>> = sc.iter().map(|n| vec![n.midi() as u8]).collect();
     let name = root.pc_name();
     Step::Play(PlayStep {
+        flats: None,
         title: format!("{} major scale", name),
         instruction: format!("Play the {} major scale, one octave up. Think about which notes are sharp or flat.", name),
         targets: tg,
+        fingers: vec![],
         any_octave: false,
         hints: false,
         score: None,

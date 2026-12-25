@@ -127,6 +127,10 @@ impl App {
 
             section(ui, "TODAY'S PRACTICE");
             goal_card(ui, mins_today, goal);
+            ui.add_space(8.0);
+            if Pill::new("SEE MY PROGRESS").small().show(ui).clicked() {
+                act = Some(Act::Nav(crate::app::Screen::Progress));
+            }
             ui.add_space(12.0);
             theme::card(ui, |ui| {
                 ui.horizontal(|ui| {
@@ -151,7 +155,7 @@ impl App {
                             ui.label(theme::title(&item.title, 17.0));
                         });
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let kind = if i == 1 { PillKind::Accent } else { PillKind::Outline };
+                            let kind = if matches!(item.label, "LESSON" | "SONG" | "FREE PLAY") { PillKind::Accent } else { PillKind::Outline };
                             if Pill::new("START").small().kind(kind).width(90.0).show(ui).clicked() {
                                 plan_start = Some(item.act.clone());
                             }
@@ -280,7 +284,12 @@ impl App {
         let units = self.units.clone();
         let next_id = self.next_incomplete().map(|l| l.id.clone());
         let mut act: Option<Act> = None;
+        if self.hilton_tab {
+            return self.screen_hilton(ui);
+        }
+        let mut tab = false;
         page(ui, |ui| {
+            crate::hilton::course_tabs(ui, &mut tab);
             page_head(ui, "ELEVEN UNITS  ·  EVERYTHING UNLOCKED", "COURSE");
             for u in &units {
                 theme::card(ui, |ui| {
@@ -321,6 +330,7 @@ impl App {
                 ui.add_space(8.0);
             }
         });
+        self.hilton_tab = tab;
         if act.is_some() {
             self.pending = act;
         }
@@ -368,33 +378,56 @@ impl App {
     pub fn screen_songbook(&mut self, ui: &mut Ui) {
         let mut act: Option<Act> = None;
         let p = pal();
-        let songs: Vec<(String, String, String, String, String, usize)> = self
+        // (id, title, composer, blurb, notes, hand results, finished a one-hand song)
+        let songs: Vec<(String, String, String, String, usize, Option<crate::progress::HandBest>, bool)> = self
             .songs
             .iter()
-            .map(|s| (s.id.to_string(), s.title.to_string(), s.composer.to_string(), s.blurb.to_string(), s.level.to_string(), s.score.onsets().len()))
+            .map(|s| {
+                let best = self.progress.song_hands.get(s.id).copied().unwrap_or_default();
+                let two = s.score.two_handed();
+                (s.id.to_string(), s.title.to_string(), s.composer.to_string(), s.blurb.to_string(), s.score.onsets().len(), two.then_some(best), !two && best.both.is_some())
+            })
             .collect();
+        let next = crate::songs_b::suggested(&self.progress);
         page(ui, |ui| {
             page_head(ui, "PLAY ALONG  ·  WAIT MODE", "SONGBOOK");
-            for (id, title, composer, blurb, level, notes) in &songs {
-                theme::card(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.vertical(|ui| {
-                            ui.set_width((ui.available_width() - 150.0).max(240.0));
-                            ui.label(caption(&format!("{}  ·  {}  ·  {} NOTES", composer, level, notes)));
-                            ui.add_space(2.0);
-                            ui.label(theme::title(title, 19.0));
-                            ui.label(theme::muted(blurb).size(13.5));
-                        });
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if Pill::new("PLAY").kind(PillKind::Accent).width(100.0).show(ui).clicked() {
-                                act = Some(Act::Song(id.clone()));
-                            }
+            if let Some(s) = next.and_then(|id| songs.iter().find(|s| s.0 == id)) {
+                ui.label(theme::muted(&format!("Suggested next: {}. Every song is open, so play in any order.", s.1)).size(13.5));
+            }
+            for (level, head, note, ids) in crate::songs_b::LEVELS {
+                section(ui, &format!("LEVEL {level}  ·  {head}"));
+                ui.label(theme::muted(note).size(13.0));
+                ui.add_space(8.0);
+                for (id, title, composer, blurb, notes, hands, done) in ids.iter().filter_map(|i| songs.iter().find(|s| s.0 == *i)) {
+                    let is_next = next == Some(id.as_str());
+                    theme::card(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.vertical(|ui| {
+                                ui.set_width((ui.available_width() - 150.0).max(240.0));
+                                ui.horizontal(|ui| {
+                                    if is_next {
+                                        ui.label(theme::caption_col("NEXT", p.accent));
+                                    }
+                                    ui.label(caption(&format!("{}  ·  {} NOTES{}", composer, notes, if *done { "  ·  PLAYED" } else { "" })));
+                                });
+                                ui.add_space(2.0);
+                                ui.label(theme::title(title, 19.0));
+                                ui.label(theme::muted(blurb).size(13.5));
+                                if let Some(best) = hands {
+                                    ui.add_space(6.0);
+                                    hand_markers(ui, best);
+                                }
+                            });
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if Pill::new("PLAY").kind(PillKind::Accent).width(100.0).show(ui).clicked() {
+                                    act = Some(Act::Song(id.clone()));
+                                }
+                            });
                         });
                     });
-                });
-                ui.add_space(2.0);
+                    ui.add_space(2.0);
+                }
             }
-            let _ = p;
             use crate::singsongs::{Group, SONGS};
             for (group, head, note) in [
                 (Group::Traditional, "INDIA & NEPAL  ·  SING ALONG", "Traditional tunes with the melody, sargam syllables and a chord chart. No words are included: sing the ones you know, or add your own."),
@@ -440,7 +473,9 @@ impl App {
             .resizable(false)
             .frame(egui::Frame::new().fill(p.surface).stroke(Stroke::new(1.0, p.line)).inner_margin(Margin { left: 0, right: 0, top: 10, bottom: 18 }))
             .show(ui, |ui| {
-                self.dock(ui, "piano", 36, 96, &[], &[], 210.0, false, true);
+                // while composing, spell the keys as the tune's key does
+                let flats = self.piano_tab == 2 && self.comp.c.key < 0;
+                self.dock(ui, "piano", 36, 96, &[], &[], 210.0, flats, true);
             });
         let held = self.input.held_notes();
         let label = music::detect(&held);
@@ -451,6 +486,7 @@ impl App {
         let history = self.piano_history.clone();
         let tab = self.piano_tab;
         let mut new_tab = tab;
+        let mut improvise = false;
         egui::CentralPanel::default().frame(egui::Frame::new().fill(p.bg)).show(ui, |ui| {
             page(ui, |ui| {
                 page_head(ui, ["FREE PLAY  ·  FIVE OCTAVES", "RECORD  ·  REPLAY  ·  EXPORT", "WRITE A SHORT TUNE"][tab.min(2)], "PIANO");
@@ -460,6 +496,7 @@ impl App {
                             new_tab = i;
                         }
                     }
+                    improvise = Pill::new("IMPROVISE").show(ui).clicked();
                 });
                 ui.add_space(18.0);
                 if tab == 1 {
@@ -507,6 +544,9 @@ impl App {
                 ui.label(theme::muted("Hold several keys to see the chord name, or two keys to see the interval.").size(13.0));
             });
         });
+        if improvise {
+            self.pending = Some(Act::Nav(crate::app::Screen::Improv));
+        }
         if new_tab != self.piano_tab {
             self.piano_tab = new_tab;
             self.audio.stop();
@@ -760,4 +800,28 @@ impl App {
         }
         let _ = Rect::NOTHING;
     }
+}
+
+/// The practice path of a two-hand song: right, then left, then both. A filled dot is done.
+fn hand_markers(ui: &mut Ui, best: &crate::progress::HandBest) {
+    use crate::score::HandChoice;
+    let p = pal();
+    ui.horizontal(|ui| {
+        for (i, h) in [HandChoice::Right, HandChoice::Left, HandChoice::Both].into_iter().enumerate() {
+            if i > 0 {
+                ui.label(theme::caption("→"));
+            }
+            let (r, _) = ui.allocate_exact_size(Vec2::new(10.0, 14.0), Sense::hover());
+            match best.get(h) {
+                Some(v) => {
+                    ui.painter().circle_filled(r.center(), 4.0, p.accent);
+                    ui.label(theme::caption_col(&format!("{} {}%", h.label(), v), p.text));
+                }
+                None => {
+                    ui.painter().circle_stroke(r.center(), 3.5, Stroke::new(1.0, p.muted));
+                    ui.label(theme::caption(h.label()));
+                }
+            }
+        }
+    });
 }

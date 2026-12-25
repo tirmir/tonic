@@ -12,6 +12,8 @@ pub enum PlanAct {
     Song(String),
     /// Spaced review session.
     Review,
+    /// The 3-minute finger warm-up.
+    Warmup,
     /// Nothing to launch (e.g. no lesson left).
     None,
 }
@@ -26,14 +28,17 @@ pub struct PlanItem {
 
 #[derive(Clone, Debug)]
 pub struct Plan {
+    /// Finger warm-up from TECHNIQUE.
+    pub hands: PlanItem,
+    /// Short drill to warm up the head.
     pub warmup: PlanItem,
     pub lesson: PlanItem,
     pub review: PlanItem,
 }
 
 impl Plan {
-    pub fn items(&self) -> [&PlanItem; 3] {
-        [&self.warmup, &self.lesson, &self.review]
+    pub fn items(&self) -> [&PlanItem; 4] {
+        [&self.hands, &self.warmup, &self.lesson, &self.review]
     }
     pub fn total_minutes(&self) -> u32 {
         self.items().iter().map(|i| i.minutes).sum()
@@ -48,9 +53,14 @@ fn drill_title(id: &str) -> String {
     DRILLS.iter().find(|d| d.id == id).map(|d| d.title.to_string()).unwrap_or_else(|| id.to_string())
 }
 
-/// Split the daily goal into warm-up / lesson / review minutes (3 / 8 / 4 at 15).
+/// Minutes for the finger warm-up: 3, or less for very short goals.
+pub fn hands_minutes(goal: u32) -> u32 {
+    (goal / 5).clamp(1, 3)
+}
+
+/// Split minutes into drill / lesson / review (3 / 8 / 4 of 15).
 pub fn split_minutes(goal: u32) -> (u32, u32, u32) {
-    let goal = goal.max(5);
+    let goal = goal.max(3);
     let w = ((goal as f32 * 0.2).round() as u32).max(1);
     let r = ((goal as f32 * 0.27).round() as u32).max(1);
     (w, goal - w - r, r)
@@ -58,11 +68,12 @@ pub fn split_minutes(goal: u32) -> (u32, u32, u32) {
 
 /// `day` is any number that changes daily (days since epoch) and rotates the choices.
 pub fn build(units: &[Unit], songs: &[Song], progress: &Progress, day: i64) -> Plan {
-    let goal = progress.settings.goal_minutes;
-    let (wm, lm, rm) = split_minutes(goal);
+    let goal = progress.settings.goal_minutes.max(5);
+    let hm = hands_minutes(goal);
+    let (wm, lm, rm) = split_minutes(goal - hm);
     let next = units.iter().flat_map(|u| u.lessons.iter()).find(|l| !progress.is_done(&l.id));
     let unit_no = next.and_then(|l| curriculum::find_lesson(units, &l.id)).map(|(u, _)| u.number).unwrap_or(99);
-    let done = progress.completed.len();
+    let suggested = crate::songs_b::suggested(progress).and_then(|id| songs.iter().find(|s| s.id == id));
 
     // warm-up by level
     let even = day.rem_euclid(2) == 0;
@@ -73,7 +84,8 @@ pub fn build(units: &[Unit], songs: &[Song], progress: &Progress, day: i64) -> P
     } else {
         "keyfinder"
     };
-    let warmup = PlanItem { label: "WARM-UP", title: drill_title(warm_id), minutes: wm, act: PlanAct::Drill(warm_id.to_string()) };
+    let hands = PlanItem { label: "WARM-UP", title: "Finger warm-up".into(), minutes: hm, act: PlanAct::Warmup };
+    let warmup = PlanItem { label: "DRILL", title: drill_title(warm_id), minutes: wm, act: PlanAct::Drill(warm_id.to_string()) };
 
     // review: weakest played drill below 8/10, otherwise a song suited to the level
     let weakest = DRILLS
@@ -87,8 +99,9 @@ pub fn build(units: &[Unit], songs: &[Song], progress: &Progress, day: i64) -> P
         _ if due > 0 => PlanItem { label: "REVIEW", title: format!("Spaced review ({} due)", due), minutes: rm, act: PlanAct::Review },
         Some((d, _)) => PlanItem { label: "REVIEW", title: d.title.to_string(), minutes: rm, act: PlanAct::Drill(d.id.to_string()) },
         None if !songs.is_empty() => {
-            let pool = (2 + done / 6).min(songs.len()).max(1);
-            let s = &songs[day.rem_euclid(pool as i64) as usize];
+            // the Songbook's suggestion; once the course is over that takes the lesson slot,
+            // so the review goes back over an earlier song
+            let s = next.and(suggested).unwrap_or(&songs[day.rem_euclid(songs.len() as i64) as usize]);
             PlanItem { label: "REVIEW", title: s.title.to_string(), minutes: rm, act: PlanAct::Song(s.id.to_string()) }
         }
         None => PlanItem { label: "REVIEW", title: "Free play".into(), minutes: rm, act: PlanAct::None },
@@ -97,14 +110,14 @@ pub fn build(units: &[Unit], songs: &[Song], progress: &Progress, day: i64) -> P
     let lesson = match next {
         Some(l) => PlanItem { label: "LESSON", title: l.title.clone(), minutes: lm, act: PlanAct::Lesson(l.id.clone()) },
         None => {
-            let s = songs.get(day.rem_euclid(songs.len().max(1) as i64) as usize);
+            let s = suggested.or_else(|| songs.get(day.rem_euclid(songs.len().max(1) as i64) as usize));
             match s {
                 Some(s) => PlanItem { label: "SONG", title: s.title.to_string(), minutes: lm, act: PlanAct::Song(s.id.to_string()) },
                 None => PlanItem { label: "FREE PLAY", title: "Free play".into(), minutes: lm, act: PlanAct::None },
             }
         }
     };
-    Plan { warmup, lesson, review }
+    Plan { hands, warmup, lesson, review }
 }
 
 /// Notification (title, body) for the daily reminder.
@@ -114,7 +127,7 @@ pub fn message(plan: &Plan, minutes_today: u32, goal: u32, streak: u32) -> (Stri
         return ("Nice work today".to_string(), format!("Streak {}. See you tomorrow.", days));
     }
     let title = format!("{} minutes at the piano", goal);
-    let body = format!("Today: {} · warm-up: {} · then {}", plan.lesson.title, plan.warmup.title, plan.review.title);
+    let body = format!("Today: {} · warm-up: {} min fingers + {} · then {}", plan.lesson.title, plan.hands.minutes, plan.warmup.title, plan.review.title);
     (title, body)
 }
 
@@ -141,8 +154,23 @@ mod tests {
         let plan = build(&units, &songs, &p, 100);
         assert_eq!(plan.lesson.act, PlanAct::Lesson("1.1".into()));
         assert_eq!(plan.warmup.act, PlanAct::Drill("keyfinder".into()));
-        assert!(matches!(plan.review.act, PlanAct::Song(_)));
+        assert_eq!(plan.review.act, PlanAct::Song("mary".into()));
+        assert_eq!(plan.hands.act, PlanAct::Warmup);
+        assert_eq!(plan.hands.minutes, 3);
         assert_eq!(plan.total_minutes(), 15);
+    }
+
+    #[test]
+    fn plan_keeps_the_daily_goal() {
+        let units = curriculum::all_units();
+        let songs = all_songs();
+        let mut p = Progress::default();
+        for g in [5, 10, 15, 20, 30, 45, 60] {
+            p.settings.goal_minutes = g;
+            let plan = build(&units, &songs, &p, 1);
+            assert_eq!(plan.total_minutes(), g);
+            assert!(plan.items().iter().all(|i| i.minutes >= 1), "{g}");
+        }
     }
 
     #[test]
@@ -172,8 +200,13 @@ mod tests {
             }
         }
         let plan = build(&units, &songs, &p, 3);
-        assert!(matches!(plan.lesson.act, PlanAct::Song(_)));
+        assert_eq!(plan.lesson.act, PlanAct::Song("mary".into()));
         assert_eq!(plan.warmup.act, PlanAct::Drill("scales".into()));
+        // the suggestion moves on with the learner, as the Songbook's does
+        p.song_hands.entry("mary".into()).or_default().both = Some(90);
+        let plan = build(&units, &songs, &p, 3);
+        assert_eq!(plan.lesson.act, PlanAct::Song(crate::songs_b::suggested(&p).unwrap().into()));
+        assert_ne!(plan.lesson.act, PlanAct::Song("mary".into()));
     }
 
     #[test]
@@ -197,7 +230,7 @@ mod tests {
         let plan = build(&units, &songs, &p, 0);
         let (t, b) = message(&plan, 3, 15, 4);
         assert_eq!(t, "15 minutes at the piano");
-        assert!(b.starts_with("Today: ") && b.contains(" · warm-up: ") && b.contains(" · then "));
+        assert!(b.starts_with("Today: ") && b.contains(" · warm-up: 3 min fingers + ") && b.contains(" · then "));
         let (t, b) = message(&plan, 15, 15, 4);
         assert_eq!(t, "Nice work today");
         assert!(b.contains("4 days"));

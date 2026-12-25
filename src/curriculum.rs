@@ -1,6 +1,6 @@
 //! Course data model, builders for terse lesson authoring, and assembly.
 
-use crate::music::parse_midis;
+use crate::music::{flats_in_text, parse_midis};
 use crate::score::{Clef, Score};
 
 #[derive(Clone, Debug)]
@@ -38,6 +38,9 @@ impl Clip {
 
 #[derive(Clone, Debug)]
 pub struct InfoStep {
+    /// Flats or sharps asked for by the notes as written in the lesson (their spelling is lost
+    /// in MIDI numbers).
+    pub flats: Option<bool>,
     pub title: String,
     pub body: Vec<String>,
     pub keys: Vec<u8>,
@@ -49,6 +52,9 @@ pub struct InfoStep {
 
 #[derive(Clone, Debug)]
 pub struct QuizStep {
+    /// Flats or sharps asked for by the notes as written in the lesson (their spelling is lost
+    /// in MIDI numbers).
+    pub flats: Option<bool>,
     pub prompt: String,
     pub options: Vec<String>,
     pub answer: usize,
@@ -61,9 +67,14 @@ pub struct QuizStep {
 
 #[derive(Clone, Debug)]
 pub struct PlayStep {
+    /// Flats or sharps asked for by the notes as written in the lesson (their spelling is lost
+    /// in MIDI numbers).
+    pub flats: Option<bool>,
     pub title: String,
     pub instruction: String,
     pub targets: Vec<Vec<u8>>,
+    /// Fingering per target for steps without a score (a score carries its own).
+    pub fingers: Vec<Vec<(u8, u8)>>,
     pub any_octave: bool,
     pub hints: bool,
     pub score: Option<Score>,
@@ -95,11 +106,23 @@ impl Step {
     pub fn is_interactive(&self) -> bool {
         !matches!(self, Step::Info(_))
     }
+    /// Which way to spell the black keys on this step: its score, then the notes it was written
+    /// with, then the note names in its wording. Sharps when none of them says.
+    pub fn prefers_flats(&self) -> bool {
+        let (score, written, text) = match self {
+            Step::Info(s) => (s.score.as_ref(), s.flats, format!("{} {}", s.title, s.body.join(" "))),
+            Step::Quiz(s) => (s.score.as_ref(), s.flats, format!("{} {}", s.prompt, s.options.join(" "))),
+            Step::Play(s) => (s.score.as_ref(), s.flats, format!("{} {}", s.title, s.instruction)),
+            Step::Rhythm(_) => return false,
+        };
+        score.and_then(|s| s.prefers_flats()).or(written).or_else(|| flats_in_text(&text)).unwrap_or(false)
+    }
+
     pub fn keys(mut self, k: &str) -> Step {
         let v = parse_midis(k);
         match &mut self {
-            Step::Info(s) => s.keys = v,
-            Step::Quiz(s) => s.keys = v,
+            Step::Info(s) => (s.keys, s.flats) = (v, flats_in_text(k)),
+            Step::Quiz(s) => (s.keys, s.flats) = (v, flats_in_text(k)),
             _ => {}
         }
         self
@@ -175,6 +198,7 @@ impl Step {
 
 pub fn info(title: &str, body: &[&str]) -> Step {
     Step::Info(InfoStep {
+        flats: None,
         title: title.into(),
         body: body.iter().map(|s| s.to_string()).collect(),
         keys: vec![],
@@ -187,6 +211,7 @@ pub fn info(title: &str, body: &[&str]) -> Step {
 
 pub fn quiz(prompt: &str, options: &[&str], answer: usize, explain: &str) -> Step {
     Step::Quiz(QuizStep {
+        flats: None,
         prompt: prompt.into(),
         options: options.iter().map(|s| s.to_string()).collect(),
         answer,
@@ -198,16 +223,33 @@ pub fn quiz(prompt: &str, options: &[&str], answer: usize, explain: &str) -> Ste
     })
 }
 
-/// Targets: space separated; `C4+E4+G4` is a chord.
+/// Targets: space separated; `C4+E4+G4` is a chord. A note may carry a finger, `C4^1`.
 pub fn targets(s: &str) -> Vec<Vec<u8>> {
-    s.split_whitespace().map(|t| parse_midis(&t.replace('+', " "))).collect()
+    s.split_whitespace().map(|t| t.split('+').flat_map(|n| parse_midis(n.split('^').next().unwrap_or(""))).collect()).collect()
+}
+
+/// The fingers written in a `targets` string: (midi, finger 1-5) per target.
+pub fn target_fingers(s: &str) -> Vec<Vec<(u8, u8)>> {
+    s.split_whitespace()
+        .map(|t| {
+            t.split('+')
+                .filter_map(|n| {
+                    let (n, f) = n.split_once('^')?;
+                    let f = f.parse().ok().filter(|f| (1..=5).contains(f))?;
+                    Some((*parse_midis(n).first()?, f))
+                })
+                .collect()
+        })
+        .collect()
 }
 
 pub fn play(title: &str, instruction: &str, tg: &str) -> Step {
     Step::Play(PlayStep {
+        flats: flats_in_text(tg),
         title: title.into(),
         instruction: instruction.into(),
         targets: targets(tg),
+        fingers: target_fingers(tg),
         any_octave: false,
         hints: true,
         score: None,
@@ -223,9 +265,11 @@ pub fn play(title: &str, instruction: &str, tg: &str) -> Step {
 pub fn play_score(title: &str, instruction: &str, score: Score) -> Step {
     let tg: Vec<Vec<u8>> = score.onsets().iter().map(|o| o.midis()).collect();
     Step::Play(PlayStep {
+        flats: None,
         title: title.into(),
         instruction: instruction.into(),
         targets: tg,
+        fingers: vec![],
         any_octave: false,
         hints: true,
         score: Some(score),
@@ -240,9 +284,11 @@ pub fn play_score(title: &str, instruction: &str, score: Score) -> Step {
 /// A play step that accepts any key `n` times.
 pub fn any_key(title: &str, instruction: &str, n: usize) -> Step {
     Step::Play(PlayStep {
+        flats: None,
         title: title.into(),
         instruction: instruction.into(),
         targets: vec![vec![]; n],
+        fingers: vec![],
         any_octave: false,
         hints: false,
         score: None,
@@ -400,5 +446,19 @@ mod tests {
         assert_eq!(c.events[0].beats, 2.0);
         assert!(c.events[1].notes.is_empty());
         assert_eq!(targets("C4 E4+G4").len(), 2);
+    }
+}
+
+#[cfg(test)]
+mod spelling_tests {
+    use super::*;
+
+    #[test]
+    fn a_step_spells_its_black_keys_from_what_it_is_about() {
+        assert!(play("C minor", "Lower the middle note.", "C4+E4+G4 C4+Eb4+G4").prefers_flats());
+        assert!(play_score("F major", "Up.", tre("F4q A4q").key(-1)).prefers_flats());
+        assert!(play_score("B flat major", "Up.", tre("Bb4q D5q").key(-2)).prefers_flats());
+        assert!(!play_score("D major", "Up.", tre("F#4q").key(2)).prefers_flats());
+        assert!(!info("Black keys", &["Groups of two and three."]).prefers_flats());
     }
 }

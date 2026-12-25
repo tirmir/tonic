@@ -16,6 +16,8 @@ pub struct WNote {
     pub hand: u8,
     /// Index into `Score::onsets()`.
     pub onset: usize,
+    /// 0 = no fingering.
+    pub finger: u8,
 }
 
 pub fn notes_of(score: &Score) -> Vec<WNote> {
@@ -24,9 +26,9 @@ pub fn notes_of(score: &Score) -> Vec<WNote> {
     for (si, st) in score.staves.iter().enumerate() {
         let mut t = 0.0f32;
         for e in &st.events {
-            for n in &e.notes {
+            for (i, n) in e.notes.iter().enumerate() {
                 let onset = onsets.iter().position(|o| (o.start - t).abs() < 0.001).unwrap_or(0);
-                out.push(WNote { start: t, dur: e.beats, midi: n.midi() as u8, hand: si.min(1) as u8, onset });
+                out.push(WNote { start: t, dur: e.beats, midi: n.midi() as u8, hand: si.min(1) as u8, onset, finger: e.finger(i) });
             }
             t += e.beats;
         }
@@ -84,6 +86,10 @@ pub struct WfData {
     /// A first bar has been picked and the second is awaited.
     pub pending: bool,
     pub height: f32,
+    /// Print finger numbers in bars that have room.
+    pub fingers: bool,
+    /// The hand the app plays, drawn faintly.
+    pub dim_hand: Option<u8>,
 }
 
 const WINDOW_BEATS: f32 = 7.0;
@@ -160,12 +166,22 @@ pub fn show(ui: &mut Ui, d: &WfData) -> Option<usize> {
         if r.height() < 2.0 {
             continue;
         }
-        let cur = d.cur == Some(n.onset);
+        let dim = d.dim_hand == Some(n.hand);
+        let cur = !dim && d.cur == Some(n.onset);
         let col = if cur { p.accent } else if n.hand == 0 { rh } else { lh };
+        let col = if dim { col.gamma_multiply(0.28) } else { col };
         painter.rect_filled(r, CornerRadius::same(4), col);
         if black && !cur {
             // keep black-key notes distinguishable: a thin outline in the page colour
             painter.rect_stroke(r, CornerRadius::same(4), Stroke::new(1.0, p.bg), egui::StrokeKind::Inside);
+        }
+        if d.fingers && n.finger > 0 && !dim && r.height() >= 12.0 && r.width() >= 9.0 {
+            // at the bottom of the bar, where it meets the key
+            let c = Pos2::new(r.center().x, r.bottom().min(bottom) - 6.5);
+            if c.y - 5.0 >= r.top().max(rect.top()) {
+                let ink = if cur { Color32::WHITE } else { p.bg };
+                painter.text(c, Align2::CENTER_CENTER, n.finger.to_string(), egui::FontId::new(10.0, theme::label_family()), ink);
+            }
         }
     }
     // hit line where the notes meet the keys

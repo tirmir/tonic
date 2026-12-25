@@ -368,11 +368,12 @@ pub struct Pill<'a> {
     enabled: bool,
     selected: bool,
     min_w: f32,
+    as_written: bool,
 }
 
 impl<'a> Pill<'a> {
     pub fn new(text: &'a str) -> Self {
-        Pill { text, kind: PillKind::Outline, small: false, enabled: true, selected: false, min_w: 0.0 }
+        Pill { text, kind: PillKind::Outline, small: false, enabled: true, selected: false, min_w: 0.0, as_written: false }
     }
     pub fn primary(text: &'a str) -> Self {
         Self::new(text).kind(PillKind::Primary)
@@ -382,6 +383,11 @@ impl<'a> Pill<'a> {
     }
     pub fn kind(mut self, k: PillKind) -> Self {
         self.kind = k;
+        self
+    }
+    /// Keep the case of the label (roman numerals: "vi" is not "VI").
+    pub fn as_written(mut self) -> Self {
+        self.as_written = true;
         self
     }
     pub fn small(mut self) -> Self {
@@ -415,7 +421,12 @@ impl<'a> Pill<'a> {
         };
         let (fill, fg) = if self.enabled { (fill, fg) } else { (Color32::TRANSPARENT, p.muted.gamma_multiply(0.7)) };
         let stroke = if self.enabled || kind != PillKind::Outline { stroke } else { Stroke::new(1.0, p.line) };
-        let galley = ui.painter().layout_job(label_job(self.text, size, fg, 1.4));
+        let mut job = label_job(self.text, size, fg, 1.4);
+        if self.as_written {
+            // same length for the ASCII labels this is used with, so the section range holds
+            job.text = self.text.to_string();
+        }
+        let galley = ui.painter().layout_job(job);
         let w = (galley.size().x + padx * 2.0).max(self.min_w);
         let sense = if self.enabled { Sense::click() } else { Sense::hover() };
         let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), sense);

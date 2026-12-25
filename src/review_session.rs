@@ -21,13 +21,22 @@ pub fn quizzy_lessons(units: &[Unit]) -> BTreeSet<String> {
 
 /// How many review items are due today.
 pub fn due_count(progress: &Progress, units: &[Unit], today: i64) -> usize {
-    review::due_count(&progress.review, &progress.completed, &quizzy_lessons(units), today)
+    let (units, completed) = with_companions(progress, units);
+    review::due_count(&progress.review, &completed, &quizzy_lessons(&units), today)
+}
+
+/// The course plus the Bill Hilton companion lessons, which are tracked separately from it.
+fn with_companions(progress: &Progress, units: &[Unit]) -> (Vec<Unit>, BTreeSet<String>) {
+    let mut units = units.to_vec();
+    units.push(crate::hilton::review_unit());
+    (units, progress.completed.union(&progress.hilton.done).cloned().collect())
 }
 
 /// Build the session: `(lesson, tag per step)`.
 pub fn build(progress: &Progress, units: &[Unit], today: i64) -> (Lesson, Vec<Option<String>>) {
-    let quiz = quizzy_lessons(units);
-    let picks = review::pick_session(&progress.review, &progress.completed, &quiz, today, SESSION_LEN);
+    let (units, completed) = with_companions(progress, units);
+    let quiz = quizzy_lessons(&units);
+    let picks = review::pick_session(&progress.review, &completed, &quiz, today, SESSION_LEN);
     let mut steps: Vec<Step> = Vec::new();
     let mut tags: Vec<Option<String>> = Vec::new();
     for p in picks {

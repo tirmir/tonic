@@ -1864,7 +1864,7 @@ fn excerpt(rng: &mut Rng, grade: u8) -> Excerpt {
         let mut ob = Vec::new();
         for &beats in b {
             let note = degree_note(tonic, def, degs[k] as usize);
-            events.push(Event { notes: vec![note], beats });
+            events.push(Event { notes: vec![note], beats, fingers: vec![] });
             ob.push((note, beats));
             k += 1;
         }

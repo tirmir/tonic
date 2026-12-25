@@ -158,6 +158,25 @@ pub fn practice_extras(ui: &mut Ui, due: usize, setting: &mut u8, unlocked: u8, 
         });
     });
     ui.add_space(8.0);
+    ui.columns(2, |cols| {
+        for (col, (title, cap, blurb, screen)) in cols.iter_mut().zip([
+            ("Play by ear", "SEVEN LEVELS", "Hear a short phrase and play it back, then see it written.", crate::app::Screen::Ear),
+            ("Improvise", "NO SCORE", "Play freely over a looping backing with the safe keys lit.", crate::app::Screen::Improv),
+        ]) {
+            theme::card(col, |ui| {
+                ui.set_min_height(110.0);
+                ui.label(caption(cap));
+                ui.add_space(4.0);
+                ui.label(theme::title(title, 18.0));
+                ui.label(theme::muted(blurb).size(13.5));
+                ui.add_space(8.0);
+                if Pill::new("OPEN").kind(PillKind::Accent).small().show(ui).clicked() {
+                    *act = Some(Act::Nav(screen));
+                }
+            });
+        }
+    });
+    ui.add_space(8.0);
     theme::card(ui, |ui| {
         ui.horizontal(|ui| {
             let (r, _) = ui.allocate_exact_size(Vec2::new(64.0, 40.0), Sense::hover());

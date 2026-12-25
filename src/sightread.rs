@@ -255,7 +255,7 @@ fn attempt(l: &Level, rng: &mut fastrand::Rng) -> Option<Melody> {
     }
 
     let clef = if l.hands == Hands::Bass { Clef::Bass } else { Clef::Treble };
-    let events: Vec<Event> = d.iter().zip(&durs).map(|(&p, &b)| Event { notes: vec![note_at(p, key)], beats: b }).collect();
+    let events: Vec<Event> = d.iter().zip(&durs).map(|(&p, &b)| Event { notes: vec![note_at(p, key)], beats: b, fingers: vec![] }).collect();
     let mut staves = vec![Staff { clef, events }];
 
     if l.hands == Hands::Both {
@@ -266,7 +266,7 @@ fn attempt(l: &Level, rng: &mut fastrand::Rng) -> Option<Melody> {
             let root = if b + 1 == bars { 0 } else if b == 0 { 0 } else { root_for(deg, b + 2 == bars) };
             let ld = C3 + (tl + root).rem_euclid(7);
             let beats = bar_len;
-            lh.push(Event { notes: vec![note_at(ld, key)], beats });
+            lh.push(Event { notes: vec![note_at(ld, key)], beats, fingers: vec![] });
         }
         staves.push(Staff { clef: Clef::Bass, events: lh });
     }
@@ -284,7 +284,7 @@ pub fn generate(level_no: u8, seed: u64) -> Melody {
         }
     }
     // unreachable in practice; a safe fallback keeps the app alive
-    let mut events: Vec<Event> = ["C4", "D4", "E4", "D4", "C4"].iter().map(|s| Event { notes: vec![SpelledNote::parse(s).unwrap()], beats: 1.0 }).collect();
+    let mut events: Vec<Event> = ["C4", "D4", "E4", "D4", "C4"].iter().map(|s| Event { notes: vec![SpelledNote::parse(s).unwrap()], beats: 1.0, fingers: vec![] }).collect();
     events.last_mut().unwrap().beats = 3.0;
     Melody { level: l.n, score: Score { staves: vec![Staff { clef: Clef::Treble, events }], time: Some((4, 4)), key: 0, pickup: 0.0 }, bpm: 60.0, key: 0, time: (4, 4), bars: 2 }
 }

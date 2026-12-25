@@ -68,12 +68,13 @@ const ROOTS: [(&str, u8, i8); 14] = [
 const TABS: [&str; 4] = ["CIRCLE OF FIFTHS", "SCALES & CHORDS", "METRONOME", "GLOSSARY"];
 
 impl App {
-    fn mini_keys(&mut self, ui: &mut Ui, id: &str, lo: u8, hi: u8, show: &[(u8, String)], height: f32) {
+    #[allow(clippy::too_many_arguments)]
+    fn mini_keys(&mut self, ui: &mut Ui, id: &str, lo: u8, hi: u8, show: &[(u8, String)], height: f32, flats: bool) {
         let mut evs = Vec::new();
         {
             let input = &self.input;
             let held = |m: u8| input.is_held(m);
-            let o = KbOpts { id, lo, hi, names: self.names, pc_keys: false, pc_base: input.pc_base, show, hints: &[], held: &held, height, prefer_flats: false };
+            let o = KbOpts { id, lo, hi, names: self.names, pc_keys: false, pc_base: input.pc_base, show, hints: &[], fingers: &[], held: &held, height, prefer_flats: flats };
             evs = keyboard_view::show(ui, &o);
         }
         for e in evs {
@@ -163,7 +164,7 @@ impl App {
             ui.add_space(8.0);
             let marks: Vec<(u8, String)> = mids.iter().enumerate().map(|(i, &m)| (m, if i == 7 { "1".to_string() } else { (i + 1).to_string() })).collect();
             let lo = (mids[0] / 12 * 12).max(36);
-            self.mini_keys(ui, "circle-kb", lo, lo + 24, &marks, 110.0);
+            self.mini_keys(ui, "circle-kb", lo, lo + 24, &marks, 110.0, k.fifths < 0);
             ui.add_space(10.0);
             ui.horizontal_wrapped(|ui| {
                 if Pill::new("▶ PLAY SCALE").kind(PillKind::Accent).small().show(ui).clicked() {
@@ -253,7 +254,7 @@ impl App {
             let marks: Vec<(u8, String)> = mids.iter().zip(labels.iter()).map(|(&m, l)| (m, l.clone())).collect();
             let top = mids.iter().copied().max().unwrap_or(72);
             let hi = if top > 83 { 96 } else { 84 };
-            self.mini_keys(ui, "explorer-kb", 60, hi, &marks, 120.0);
+            self.mini_keys(ui, "explorer-kb", 60, hi, &marks, 120.0, flats_of(&notes).unwrap_or(false));
             ui.add_space(10.0);
             ui.horizontal(|ui| {
                 if Pill::new(if chord_mode { "▶ PLAY CHORD" } else { "▶ PLAY SCALE" }).kind(PillKind::Accent).small().show(ui).clicked() {

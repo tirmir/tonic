@@ -26,6 +26,7 @@ enum Cmd {
     Sustain(bool),
     Volume(f32),
     Seq(Vec<(f64, Action)>),
+    Backing(Vec<(f64, Action)>),
     StopSeq,
     MetroStart(f64, u32),
     MetroStop,
@@ -183,6 +184,12 @@ impl Audio {
         let _ = self.tx.send(Cmd::StopSeq);
     }
 
+    /// Accompaniment for wait mode: add note events to the sequence without releasing the notes
+    /// already sounding. Notes queued earlier that have not started yet are dropped.
+    pub fn back_up(&self, events: Vec<(f64, Action)>) {
+        let _ = self.tx.send(Cmd::Backing(events));
+    }
+
     pub fn play_chord(&self, notes: &[u8], vel: f32, dur: f64) {
         let mut ev: Vec<(f64, Action)> = notes.iter().map(|&n| (0.0, Action::On(n, vel))).collect();
         ev.extend(notes.iter().map(|&n| (dur, Action::Off(n))));
@@ -233,6 +240,17 @@ impl Audio {
             self.shared.metro_on.load(Ordering::Relaxed),
         )
     }
+}
+
+/// The queue after adding accompaniment at sample `pos`: of the old events only the note-offs
+/// survive (so sounding notes still end), except for keys that are about to be struck again.
+/// `new` is timed relative to `pos`.
+fn merge_backing(pending: &[(u64, Action)], pos: u64, new: &[(u64, Action)]) -> Vec<(u64, Action)> {
+    let struck = |m: u8| new.iter().any(|(_, a)| matches!(a, Action::On(n, _) if *n == m));
+    let mut ev: Vec<(u64, Action)> = pending.iter().filter(|(_, a)| matches!(a, Action::Off(m) if !struck(*m))).copied().collect();
+    ev.extend(new.iter().map(|&(t, a)| (pos + t, a)));
+    ev.sort_by_key(|e| e.0);
+    ev
 }
 
 /// Convert score onsets into timed events. `bpm` is quarter notes per minute.
@@ -697,6 +715,17 @@ impl Engine {
                 self.shared.seq_index.store(-1, Ordering::Relaxed);
                 self.seq = Some(SeqState { ev, next: 0, pos: 0 });
             }
+            Cmd::Backing(events) => {
+                let sr = self.sr as f64;
+                let new: Vec<(u64, Action)> = events.into_iter().map(|(t, a)| ((t.max(0.0) * sr) as u64, a)).collect();
+                let (pos, pending) = match self.seq.take() {
+                    Some(s) => (s.pos, s.ev[s.next..].to_vec()),
+                    None => (0, vec![]),
+                };
+                self.shared.seq_active.store(true, Ordering::Relaxed);
+                self.shared.seq_index.store(-1, Ordering::Relaxed);
+                self.seq = Some(SeqState { ev: merge_backing(&pending, pos, &new), next: 0, pos });
+            }
             Cmd::StopSeq => self.stop_seq(),
             Cmd::MetroStart(secs, per_bar) => {
                 self.metro = Some(Metro { interval: (secs * self.sr as f64) as u64, until: 0, beat: 0, per_bar });
@@ -794,5 +823,19 @@ impl Engine {
         self.voices.retain(|v| !v.finished());
         self.svoices.retain(|v| !v.finished());
         self.clicks.retain(|c| c.env > 0.002);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backing_keeps_note_offs_and_drops_unplayed_notes() {
+        let pending = [(50, Action::Off(48)), (60, Action::On(55, 0.7)), (90, Action::Off(55)), (95, Action::Off(60))];
+        let new = [(0, Action::On(60, 0.7)), (30, Action::Off(60))];
+        let ev = merge_backing(&pending, 40, &new);
+        let got: Vec<(u64, String)> = ev.iter().map(|(t, a)| (*t, format!("{a:?}"))).collect();
+        assert_eq!(got, [(40, "On(60, 0.7)".to_string()), (50, "Off(48)".into()), (70, "Off(60)".into()), (90, "Off(55)".into())]);
     }
 }

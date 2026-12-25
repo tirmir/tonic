@@ -141,7 +141,7 @@ impl Composition {
     pub fn add(&mut self, staff: usize, note: Option<SpelledNote>, want: f32) -> Added {
         let rem = self.remaining_in_bar(staff);
         let beats = Self::fit(want, rem);
-        self.staves[staff].push(Event { notes: note.into_iter().collect(), beats });
+        self.staves[staff].push(Event { notes: note.into_iter().collect(), beats, fingers: vec![] });
         Added { beats, shortened: (beats - want).abs() > 0.001 }
     }
 
@@ -194,7 +194,7 @@ impl Composition {
                     let rem = if used < 0.001 || bl - used < 0.001 { bl } else { bl - used };
                     let piece = Self::fit(left, rem).min(left);
                     let piece = if (piece - left).abs() < 0.001 { left } else { Self::fit(piece, rem) };
-                    self.staves[si].push(Event { notes: e.notes.clone(), beats: piece });
+                    self.staves[si].push(Event { notes: e.notes.clone(), beats: piece, fingers: vec![] });
                     t += piece;
                     left -= piece;
                 }

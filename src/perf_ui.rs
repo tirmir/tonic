@@ -42,11 +42,15 @@ fn column(ui: &mut Ui, cap: &str, value: Option<u32>, none_text: &str) {
     }
 }
 
-pub fn card(ui: &mut Ui, rep: &Report) {
+/// `hand` names the hand that was practised in a two-hand piece ("LEFT HAND").
+pub fn card(ui: &mut Ui, rep: &Report, hand: Option<&str>) {
     let p = pal();
     theme::card(ui, |ui| {
         ui.horizontal(|ui| {
-            ui.label(caption("HOW THAT WENT"));
+            match hand {
+                Some(h) => ui.label(caption(&format!("HOW THAT WENT  ·  {}", h))),
+                None => ui.label(caption("HOW THAT WENT")),
+            };
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.label(caption(match rep.mode {
                     Mode::InTime => "IN TIME",

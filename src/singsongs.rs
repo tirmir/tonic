@@ -391,6 +391,19 @@ pub struct Chord {
 }
 
 /// Parse "C", "F#m", "Bb", "Gsus4", "A7", "Cmaj7"...
+impl Chord {
+    /// The chord's notes with their letter names.
+    pub fn spelled(&self) -> Vec<SpelledNote> {
+        let at = self.name.chars().take_while(|c| !c.is_ascii_lowercase() && !c.is_ascii_digit()).map(char::len_utf8).sum();
+        let (root, symbol) = self.name.split_at(at);
+        let root = SpelledNote::parse(&format!("{}3", root.replace('♭', "b").replace('♯', "#")));
+        match (root, CHORDS.iter().find(|d| d.symbol == symbol)) {
+            (Some(r), Some(d)) => spell_chord(r, d),
+            _ => vec![],
+        }
+    }
+}
+
 pub fn parse_chord(sym: &str) -> Option<Chord> {
     let mut it = sym.chars();
     let letter = it.next()?;
@@ -510,8 +523,9 @@ impl SingSong {
         let chords: Vec<Event> = slots
             .iter()
             .map(|s| Event {
-                notes: s.chord.midis.iter().map(|&m| SpelledNote::from_midi(m as i32, false)).collect(),
+                notes: s.chord.spelled(),
                 beats: s.beats,
+                fingers: vec![],
             })
             .collect();
         let mut sc = match self.melody_score() {
@@ -520,7 +534,7 @@ impl SingSong {
                 // a treble staff of rests so the chords sit on the left-hand side of the waterfall
                 let bl = self.bar_len();
                 let bars = (self.total_beats() / bl).round() as usize;
-                let rests = (0..bars).map(|_| Event { notes: vec![], beats: bl }).collect();
+                let rests = (0..bars).map(|_| Event { notes: vec![], beats: bl, fingers: vec![] }).collect();
                 let mut s = Score::new(Clef::Treble, "rw").time(self.time.0, self.time.1);
                 s.staves[0].events = rests;
                 s
@@ -610,6 +624,23 @@ mod tests {
     fn full_scores_for_the_waterfall_are_consistent() {
         for s in SONGS {
             check_score(&s.full_score()).unwrap_or_else(|e| panic!("{}: {e}", s.title));
+        }
+    }
+}
+
+#[cfg(test)]
+mod spelling_tests {
+    use super::*;
+
+    #[test]
+    fn chords_keep_their_letter_names() {
+        let names = |sym: &str| parse_chord(sym).unwrap().spelled().iter().map(|n| n.pc_name()).collect::<Vec<_>>().join(" ");
+        assert_eq!(names("C7"), "C E G B♭");
+        assert_eq!(names("Bb"), "B♭ D F");
+        assert_eq!(names("F#m"), "F♯ A C♯");
+        for sym in ["C7", "Bb", "Eb", "Dm"] {
+            let c = parse_chord(sym).unwrap();
+            assert_eq!(c.spelled().iter().map(|n| n.midi() as u8).collect::<Vec<_>>(), c.midis);
         }
     }
 }

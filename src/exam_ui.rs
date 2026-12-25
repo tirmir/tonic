@@ -537,7 +537,7 @@ impl App {
             egui::Panel::bottom("exam_dock")
                 .resizable(false)
                 .frame(egui::Frame::new().fill(p.surface).stroke(Stroke::new(1.0, p.line)).inner_margin(Margin { left: 0, right: 0, top: 10, bottom: 14 }))
-                .show(ui, |ui| self.dock(ui, "exam_dock", 48, 84, &[], &[], 132.0, q.prompt.contains('♭'), true));
+                .show(ui, |ui| self.dock(ui, "exam_dock", 48, 84, &[], &[], 132.0, q.score.as_ref().and_then(|s| s.prefers_flats()).or_else(|| crate::music::flats_in_text(&q.prompt)).unwrap_or(false), true));
         }
         // footer
         let mut nav: Option<usize> = None;

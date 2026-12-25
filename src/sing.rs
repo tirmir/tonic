@@ -68,6 +68,15 @@ struct Data {
     sa: Option<i32>,
 }
 
+impl Data {
+    /// Flats or sharps around chord `i`: the chord itself, else the song's other chords, else
+    /// the melody's key.
+    fn flats(&self, i: usize) -> bool {
+        let of = |s: &Slot| crate::music::flats_of(&s.chord.spelled());
+        self.slots.get(i).and_then(of).or_else(|| self.slots.iter().find_map(of)).or_else(|| self.melody.as_ref().and_then(Score::prefers_flats)).unwrap_or(false)
+    }
+}
+
 #[derive(Clone, Default)]
 struct SlotSt {
     seen: u16,
@@ -228,6 +237,10 @@ impl SingRun {
             paste_split: None,
             clear_ask: None,
         }
+    }
+
+    pub fn perf_report(&self) -> Option<&perf::Report> {
+        self.report.as_ref()
     }
 
     pub fn song(&self) -> &'static SingSong {
@@ -552,7 +565,7 @@ impl SingRun {
             }
             None => {
                 st.wrong += 1;
-                let flats = d.song.melody.as_ref().map(|m| m.key < 0).unwrap_or(false);
+                let flats = d.flats(i);
                 self.feedback = Some((format!("That was {}. It is not in {}.", crate::music::midi_pc_name(e.midi as i32, flats), chord.name), false));
             }
         }
@@ -714,6 +727,11 @@ impl SingRun {
 
     // ------------------------------------------------------------------ dock
 
+    /// Spelling for the keyboard, from the chord shown now.
+    pub fn prefer_flats(&self) -> bool {
+        self.d.flats(self.now_slot().unwrap_or(0))
+    }
+
     /// Chord tones to tint on the keyboard.
     pub fn dock_keys(&self) -> Vec<(u8, String)> {
         let Some(i) = self.now_slot() else { return vec![] };
@@ -746,7 +764,7 @@ impl SingRun {
             Pos::Idle => self.range().0,
         };
         let cur = self.d.full_starts.iter().rposition(|&s| s <= pos + 1e-3).filter(|_| pos >= 0.0 && !self.done);
-        Some(WfData { notes: waterfall::notes_of(&self.d.full), spans: self.d.bars.clone(), lo, hi, pos, cur, looped: self.ab, pending: self.ab_pending.is_some(), height })
+        Some(WfData { notes: waterfall::notes_of(&self.d.full), spans: self.d.bars.clone(), lo, hi, pos, cur, looped: self.ab, pending: self.ab_pending.is_some(), height, fingers: false, dim_hand: None })
     }
 
     /// Put the player into a practice state for snapshots.
@@ -802,7 +820,7 @@ impl SingRun {
 
 // ====================================================================== UI
 
-fn paint_chord_big(painter: &egui::Painter, pos: Pos2, name: &str, cell: f32, color: egui::Color32) -> f32 {
+pub(crate) fn paint_chord_big(painter: &egui::Painter, pos: Pos2, name: &str, cell: f32, color: egui::Color32) -> f32 {
     let mut chars = name.chars();
     let mut head = String::new();
     if let Some(c) = chars.next() {
@@ -827,7 +845,7 @@ fn paint_chord_big(painter: &egui::Painter, pos: Pos2, name: &str, cell: f32, co
     right - pos.x
 }
 
-fn chord_width(ui: &Ui, name: &str, cell: f32) -> f32 {
+pub(crate) fn chord_width(ui: &Ui, name: &str, cell: f32) -> f32 {
     let mut ch = name.chars();
     let mut n = 1;
     let rest: String = {
@@ -980,7 +998,7 @@ impl SingRun {
         if self.done {
             if let Some(rep) = &self.report {
                 ui.add_space(10.0);
-                crate::perf_ui::card(ui, rep);
+                crate::perf_ui::card(ui, rep, None);
             }
             if let Some(pct) = self.tally.percent() {
                 ui.add_space(8.0);

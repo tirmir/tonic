@@ -1,5 +1,6 @@
 //! Persistent progress, settings and date helpers.
 
+use crate::score::HandChoice;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -45,6 +46,8 @@ pub struct Settings {
     pub instrument_sampled: bool,
     /// The sing-along intro card has been dismissed.
     pub sing_intro_seen: bool,
+    /// Show finger numbers on the staff, keyboard and waterfall.
+    pub fingers: bool,
 }
 
 impl Default for Settings {
@@ -60,6 +63,7 @@ impl Default for Settings {
             goal_minutes: 15,
             instrument_sampled: false,
             sing_intro_seen: false,
+            fingers: true,
         }
     }
 }
@@ -71,6 +75,25 @@ pub struct SightPrefs {
     pub level: u8,
     /// Melodies finished.
     pub played: u32,
+}
+
+/// Best result of a two-hand song per hand choice; `None` = never finished that way.
+#[derive(Serialize, Deserialize, Default, Clone, Copy, PartialEq, Debug)]
+#[serde(default)]
+pub struct HandBest {
+    pub right: Option<u32>,
+    pub left: Option<u32>,
+    pub both: Option<u32>,
+}
+
+impl HandBest {
+    pub fn get(&self, hand: HandChoice) -> Option<u32> {
+        match hand {
+            HandChoice::Right => self.right,
+            HandChoice::Left => self.left,
+            HandChoice::Both => self.both,
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize, Default, Clone)]
@@ -88,6 +111,17 @@ pub struct Progress {
     pub sight: SightPrefs,
     /// Mock exam results.
     pub exams: crate::exam::ExamRecords,
+    /// Bill Hilton course: videos watched and companion lessons done.
+    #[serde(default)]
+    pub hilton: crate::hilton::HiltonProgress,
+    /// TECHNIQUE section: independence, warm-ups, pedalling and touch.
+    #[serde(default)]
+    pub technique: crate::technique::TechniqueProgress,
+    /// Dated results for the PROGRESS screen and best chord changes.
+    #[serde(default)]
+    pub history: crate::history::History,
+    /// Song id to best results per hand choice.
+    pub song_hands: BTreeMap<String, HandBest>,
     #[serde(skip)]
     pub dry: bool,
 }
@@ -123,7 +157,12 @@ impl Progress {
     }
 
     pub fn complete(&mut self, id: &str) {
-        self.completed.insert(id.to_string());
+        // companion lessons stay out of `completed`, so they never count towards the course
+        if id.starts_with(crate::hilton::PREFIX) {
+            self.hilton.done.insert(id.to_string());
+        } else {
+            self.completed.insert(id.to_string());
+        }
         crate::review::lesson_completed(&mut self.review, id, today_num());
         self.mark_today();
     }
@@ -131,6 +170,17 @@ impl Progress {
     pub fn mark_today(&mut self) {
         self.practice_days.insert(today_string());
         self.save();
+    }
+
+    pub fn record_song_hand(&mut self, song: &str, hand: HandChoice, score: u32) {
+        let b = self.song_hands.entry(song.to_string()).or_default();
+        let slot = match hand {
+            HandChoice::Right => &mut b.right,
+            HandChoice::Left => &mut b.left,
+            HandChoice::Both => &mut b.both,
+        };
+        *slot = Some(slot.map_or(score, |s| s.max(score)));
+        self.mark_today();
     }
 
     pub fn record_best(&mut self, drill: &str, score: u32) {
@@ -164,9 +214,13 @@ impl Progress {
         self.practice_days.clear();
         self.practice_secs.clear();
         self.best.clear();
+        self.song_hands.clear();
         self.review = Default::default();
         self.sight = Default::default();
         self.exams = Default::default();
+        self.hilton = Default::default();
+        self.technique = Default::default();
+        self.history = Default::default();
         self.save();
     }
 
@@ -280,6 +334,39 @@ mod tests {
         assert_eq!(q.review.items["interval:5th"].misses, 1);
         assert!(q.review.lessons.contains_key("2.1"));
         assert_eq!(q.sight.level, 3);
+    }
+
+    #[test]
+    fn fingers_and_hand_results_are_backwards_compatible() {
+        let p: Progress = serde_json::from_str(r#"{"completed":["1.1"],"settings":{"volume":0.5}}"#).unwrap();
+        assert!(p.settings.fingers && p.song_hands.is_empty());
+        let mut p = Progress::default();
+        p.dry = true;
+        p.settings.fingers = false;
+        p.record_song_hand("ode", HandChoice::Left, 80);
+        p.record_song_hand("ode", HandChoice::Left, 60);
+        let q: Progress = serde_json::from_str(&serde_json::to_string(&p).unwrap()).unwrap();
+        assert!(!q.settings.fingers);
+        assert_eq!(q.song_hands["ode"].get(HandChoice::Left), Some(80));
+        assert_eq!(q.song_hands["ode"].get(HandChoice::Right), None);
+    }
+
+    /// A file as written before songs, technique, history and the companion were stored.
+    #[test]
+    fn an_older_save_keeps_lessons_streak_and_settings() {
+        let today = today_string();
+        let old = format!(
+            r#"{{"completed":["1.1","1.2"],"practice_days":["{today}"],"best":{{"drill:treble":7}},
+            "practice_secs":{{"{today}":600}},
+            "settings":{{"goal_minutes":20,"theme_mode":"dark","reminder":false,"volume":0.4}},
+            "song_hands":{{"saints":{{"both":80}},"no-such-song":{{"both":50}}}}}}"#
+        );
+        let p: Progress = serde_json::from_str(&old).expect("old saves must load");
+        assert!(p.is_done("1.1") && p.is_done("1.2"));
+        assert_eq!(p.streak(), 1);
+        assert_eq!((p.settings.goal_minutes, p.settings.reminder, p.settings.theme_mode), (20, false, ThemeMode::Dark));
+        assert_eq!((p.secs_today(), p.best["drill:treble"]), (600, 7));
+        assert!(crate::songs_b::suggested(&p).is_some());
     }
 
     #[test]

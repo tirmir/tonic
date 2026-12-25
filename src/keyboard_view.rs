@@ -15,6 +15,8 @@ pub struct KbOpts<'a> {
     /// (midi, label); empty label falls back to the note name
     pub show: &'a [(u8, String)],
     pub hints: &'a [u8],
+    /// (midi, finger 1-5), drawn as a numbered dot on keys that are also in `hints`.
+    pub fingers: &'a [(u8, u8)],
     pub held: &'a dyn Fn(u8) -> bool,
     pub height: f32,
     pub prefer_flats: bool,
@@ -107,6 +109,7 @@ pub fn show(ui: &mut egui::Ui, o: &KbOpts) -> Vec<KbEvent> {
     let t = ui.input(|i| i.time);
     let show_of = |m: u8| o.show.iter().find(|(k, _)| *k == m);
     let hinted = |m: u8| o.hints.contains(&m);
+    let finger_of = |m: u8| o.fingers.iter().find(|f| f.0 == m).map(|f| f.1);
     if !o.hints.is_empty() {
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(40));
     }
@@ -147,9 +150,16 @@ pub fn show(ui: &mut egui::Ui, o: &KbOpts) -> Vec<KbEvent> {
             by -= 16.0;
         }
         if hinted(*m) {
-            let rad = 4.5 + 1.5 * (t * 6.0).sin() as f32;
-            painter.circle_filled(Pos2::new(r.center().x, by), rad, p.accent);
-            by -= 16.0;
+            match finger_of(*m) {
+                Some(f) => {
+                    let rad = (ww * 0.45).min(8.5) + 0.8 * (t * 6.0).sin() as f32;
+                    finger_dot(&painter, Pos2::new(r.center().x, by - 2.0), rad, f, held);
+                }
+                None => {
+                    let rad = 4.5 + 1.5 * (t * 6.0).sin() as f32;
+                    painter.circle_filled(Pos2::new(r.center().x, by), rad, p.accent);
+                }
+            }
         }
         if let Some(l) = pc_label(*m) {
             let c = Pos2::new(r.center().x, bh + 16.0);
@@ -178,14 +188,29 @@ pub fn show(ui: &mut egui::Ui, o: &KbOpts) -> Vec<KbEvent> {
             by -= 15.0;
         }
         if hinted(*m) {
-            let rad = 4.0 + 1.5 * (t * 6.0).sin() as f32;
-            painter.circle_filled(Pos2::new(r.center().x, by), rad, p.accent);
+            match finger_of(*m) {
+                Some(f) => {
+                    let rad = (bw * 0.5).min(8.0) + 0.8 * (t * 6.0).sin() as f32;
+                    finger_dot(&painter, Pos2::new(r.center().x, by - 1.0), rad, f, held);
+                }
+                None => {
+                    let rad = 4.0 + 1.5 * (t * 6.0).sin() as f32;
+                    painter.circle_filled(Pos2::new(r.center().x, by), rad, p.accent);
+                }
+            }
         }
         if let Some(l) = pc_label(*m) {
             painter.text(Pos2::new(r.center().x, r.top() + 14.0), Align2::CENTER_CENTER, l, font(10.0), Color32::from_rgb(0xCC, 0xCC, 0xCC));
         }
     }
     events
+}
+
+fn finger_dot(painter: &egui::Painter, c: Pos2, rad: f32, finger: u8, held: bool) {
+    let (fill, ink) = if held { (Color32::WHITE, theme::ACCENT) } else { (theme::ACCENT, Color32::WHITE) };
+    painter.circle_filled(c, rad, fill);
+    painter.circle_stroke(c, rad, Stroke::new(1.0, Color32::WHITE));
+    painter.text(c, Align2::CENTER_CENTER, finger.to_string(), FontId::new(11.0, theme::label_family()), ink);
 }
 
 fn painter_chip(painter: &egui::Painter, c: Pos2, text: &str, held: bool) {

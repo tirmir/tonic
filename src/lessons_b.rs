@@ -19,7 +19,7 @@ fn u5() -> Unit {
                     "A **half step** (or semitone) is the distance from one key to the very next key, black or white. A **whole step** (tone) is two half steps: you skip one key in between.",
                     "From C to the black key above it is a half step. From C to D is a whole step.",
                 ]).keys("C4 C#4 D4"),
-                play("Two half steps", "Start on C, play the next key up (a half step), then the next key (another half step).", "C4 C#4 D4"),
+                play("Two half steps", "Start on C, play the next key up (a half step), then the next key (another half step).", "C4^1 C#4^3 D4^1"),
                 info("No black key in between", &[
                     "Look closely: **E and F** have no black key between them, and neither do **B and C**. So these pairs are half steps even though both keys are white.",
                 ]).keys("E4 F4 B4 C5"),
@@ -73,10 +73,10 @@ fn u6() -> Unit {
                 info("C major: all white keys", &[
                     "Starting on C and using only white keys gives exactly that pattern. The half steps fall between **E–F** and **B–C**, the places with no black key.",
                     "Split into two groups of four notes (tetrachords): C D E F and G A B C. Each follows W W H, with a whole step in between.",
-                ]).score(Score::new(Clef::Treble, "C4q D4q E4q F4q | G4q A4q B4q C5q")),
+                ]).score(Score::new(Clef::Treble, "C4^1q D4^2q E4^3q F4^1q | G4^2q A4^3q B4^4q C5^5q")),
                 quiz("What is the step pattern of every major scale?", &["W W H W W W H", "W H W W H W W", "H W W H W W W"], 0, "Whole, whole, half, whole, whole, whole, half."),
                 quiz("In C major, between which notes are the half steps?", &["E–F and B–C", "C–D and G–A", "D–E and F–G"], 0, "The two natural half steps: E–F and B–C."),
-                play_score("C major scale", "Play the scale up, one octave.", Score::new(Clef::Treble, "C4q D4q E4q F4q | G4q A4q B4q C5q")),
+                play_score("C major scale", "Play the scale up, one octave.", Score::new(Clef::Treble, "C4^1q D4^2q E4^3q F4^1q | G4^2q A4^3q B4^4q C5^5q")),
             ]),
             lesson("Scale fingering", 9, vec![
                 info("Thumb under, hand over", &[
@@ -85,27 +85,27 @@ fn u6() -> Unit {
                 ]).tip("Keep your wrist level and quiet. The thumb should slide under before you need it."),
                 quiz("In the right hand, which finger passes under going up the scale?", &["The thumb", "The pinky", "The ring finger"], 0, "The thumb tucks under finger 3 so the hand can keep moving."),
                 quiz("In the left hand going up from C, after the thumb plays G, which finger crosses over?", &["3", "4", "5"], 0, "Finger 3 crosses over the thumb to reach A."),
-                play("Right hand, up and down", "C major, two directions: 1 2 3 1 2 3 4 5, then back.", "C4 D4 E4 F4 G4 A4 B4 C5 B4 A4 G4 F4 E4 D4 C4"),
-                play("Left hand, up and down", "5 4 3 2 1 3 2 1, then back down.", "C3 D3 E3 F3 G3 A3 B3 C4 B3 A3 G3 F3 E3 D3 C3"),
+                play("Right hand, up and down", "C major, two directions: 1 2 3 1 2 3 4 5, then back.", "C4^1 D4^2 E4^3 F4^1 G4^2 A4^3 B4^4 C5^5 B4^4 A4^3 G4^2 F4^1 E4^3 D4^2 C4^1"),
+                play("Left hand, up and down", "5 4 3 2 1 3 2 1, then back down.", "C3^5 D3^4 E3^3 F3^2 G3^1 A3^3 B3^2 C4^1 B3^2 A3^3 G3^1 F3^2 E3^3 D3^4 C3^5"),
             ]),
             lesson("G major (one sharp)", 8, vec![
                 info("Same pattern, new start", &[
                     "Start the pattern on G. Playing only white keys would put a half step in the wrong place: F to G is a whole step, but the major scale needs a **half step** between the 7th and 8th notes.",
                     "So the seventh note is raised to **F♯**. G major has one sharp.",
-                ]).keys("G4 A4 B4 C5 D5 E5 F#5 G5").score(Score::new(Clef::Treble, "G4q A4q B4q C5q | D5q E5q F#5q G5q").key(1)),
+                ]).keys("G4 A4 B4 C5 D5 E5 F#5 G5").score(Score::new(Clef::Treble, "G4^1q A4^2q B4^3q C5^1q | D5^2q E5^3q F#5^4q G5^5q").key(1)),
                 quiz("Which note is sharpened in G major?", &["C", "F", "B"], 1, "F becomes F♯, creating the half step to G at the top."),
-                play_score("G major up", "Notice the key signature: it makes every F a sharp.", Score::new(Clef::Treble, "G4q A4q B4q C5q | D5q E5q F#5q G5q").key(1)),
-                play_score("G major down", "Now back down. Same fingering mirrored.", Score::new(Clef::Treble, "G5q F#5q E5q D5q | C5q B4q A4q G4q").key(1)),
+                play_score("G major up", "Notice the key signature: it makes every F a sharp.", Score::new(Clef::Treble, "G4^1q A4^2q B4^3q C5^1q | D5^2q E5^3q F#5^4q G5^5q").key(1)),
+                play_score("G major down", "Now back down. Same fingering mirrored.", Score::new(Clef::Treble, "G5^5q F#5^4q E5^3q D5^2q | C5^1q B4^3q A4^2q G4^1q").key(1)),
                 quiz("Why do we need F♯ in G major?", &["To keep a half step between notes 7 and 8", "Because F is hard to play", "To make the scale louder"], 0, "The major pattern needs a half step from the 7th note to the octave."),
             ]),
             lesson("F major (one flat)", 8, vec![
                 info("The first flat key", &[
                     "Build the pattern on F: F G A, then the fourth note must be a **half step** above A, which is **B♭**, not B. After that C D E F follow the pattern.",
                     "F major has one flat: B♭. The key signature puts a flat on the B line.",
-                ]).keys("F4 G4 A4 Bb4 C5 D5 E5 F5").score(Score::new(Clef::Treble, "F4q G4q A4q Bb4q | C5q D5q E5q F5q").key(-1)),
+                ]).keys("F4 G4 A4 Bb4 C5 D5 E5 F5").score(Score::new(Clef::Treble, "F4^1q G4^2q A4^3q Bb4^4q | C5^1q D5^2q E5^3q F5^4q").key(-1)),
                 quiz("Which note is flattened in F major?", &["B", "E", "A"], 0, "B becomes B♭ so the pattern has a half step between A and the 4th note."),
-                play_score("F major up", "Use fingering 1 2 3 4 then thumb under: 1 2 3 4.", Score::new(Clef::Treble, "F4q G4q A4q Bb4q | C5q D5q E5q F5q").key(-1)),
-                play_score("F major down", "Back down again.", Score::new(Clef::Treble, "F5q E5q D5q C5q | Bb4q A4q G4q F4q").key(-1)),
+                play_score("F major up", "Use fingering 1 2 3 4 then thumb under: 1 2 3 4.", Score::new(Clef::Treble, "F4^1q G4^2q A4^3q Bb4^4q | C5^1q D5^2q E5^3q F5^4q").key(-1)),
+                play_score("F major down", "Back down again.", Score::new(Clef::Treble, "F5^4q E5^3q D5^2q C5^1q | Bb4^4q A4^3q G4^2q F4^1q").key(-1)),
             ]),
             lesson("Key signatures", 9, vec![
                 info("Sharps and flats up front", &[
@@ -139,7 +139,7 @@ fn u6() -> Unit {
                     "It uses **eighth notes**, which are twice as quick as quarter notes: two fit in one beat. We cover them fully in Unit 10, so for now just play them twice as fast as the quarters.",
                 ]).score(songs::minuet()).tip("Practise slowly first, then speed up once the eighth notes feel even."),
                 quiz("Why does every F in this piece get a sharp?", &["The key signature says so", "It is marked piano", "It is the last note"], 0, "The F♯ in the key signature applies to every F in the piece."),
-                play_score("First four measures", "Read the notes, hints show the next one.", Score::new(Clef::Treble, "D5q G4e A4e B4e C5e | D5q G4q G4q | E5q C5e D5e E5e F#5e | G5q G4q G4q").time(3, 4).key(1)),
+                play_score("First four measures", "Read the notes, hints show the next one.", Score::new(Clef::Treble, "D5^5q G4^1e A4^2e B4^3e C5^4e | D5^5q G4^1q G4^1q | E5^4q C5^1e D5^2e E5^3e F#5^4e | G5^5q G4^1q G4^1q").time(3, 4).key(1)),
                 play_score("Whole piece", "Eight measures. Take it at your own pace.", songs::minuet()),
                 quiz("How many beats are in each measure of this piece?", &["2", "3", "4"], 1, "3/4: three quarter-note beats."),
             ]),

@@ -4,6 +4,14 @@
 //! `PITCH[+PITCH...]DUR[.]` or a rest `rDUR[.]`. Durations: w h q e s; a
 //! trailing `t` makes a triplet value (`et` = one third of a beat), `..` double-dots.
 //! For the Rhythm clef, tokens are only durations (`q q h rq e e`).
+//!
+//! FINGERING (optional): `^1`..`^5` written directly after a pitch, before the duration
+//! (1 = thumb, 5 = little finger, either hand). Each note of a chord takes its own:
+//! `E4^3q`, `C4^1+E4^3+G4^5h`, `F#4^2e`. Notes without `^` have no fingering. `^` appears
+//! nowhere else in the DSL, so unfingered strings parse as before.
+//!
+//! HANDS: in a two-staff score staff 0 is the right hand and staff 1 the left.
+//! `split_hands` divides such a score into the learner's notes and the app's notes.
 
 use crate::music::SpelledNote;
 
@@ -23,12 +31,113 @@ pub struct Event {
     /// Empty = rest.
     pub notes: Vec<SpelledNote>,
     pub beats: f32,
+    /// Empty = no fingering, otherwise one entry per note (same order), 0 = none.
+    pub fingers: Vec<u8>,
 }
 
 impl Event {
     pub fn is_rest(&self) -> bool {
         self.notes.is_empty()
     }
+    /// Fingering of note `i`, 0 when not given.
+    pub fn finger(&self, i: usize) -> u8 {
+        self.fingers.get(i).copied().unwrap_or(0)
+    }
+}
+
+/// Which hand(s) the learner plays in a two-staff piece.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum HandChoice {
+    #[default]
+    Both,
+    Right,
+    Left,
+}
+
+impl HandChoice {
+    pub const ALL: [HandChoice; 3] = [HandChoice::Both, HandChoice::Right, HandChoice::Left];
+    pub fn label(self) -> &'static str {
+        match self {
+            HandChoice::Both => "BOTH",
+            HandChoice::Right => "RIGHT",
+            HandChoice::Left => "LEFT",
+        }
+    }
+    /// Does the learner play the notes of staff `staff`?
+    pub fn plays(self, staff: usize) -> bool {
+        match self {
+            HandChoice::Both => true,
+            HandChoice::Right => staff == 0,
+            HandChoice::Left => staff != 0,
+        }
+    }
+    /// The staff the app plays instead of the learner, if any.
+    pub fn app_staff(self) -> Option<usize> {
+        match self {
+            HandChoice::Both => None,
+            HandChoice::Right => Some(1),
+            HandChoice::Left => Some(0),
+        }
+    }
+}
+
+/// One note of a hand-split onset.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct HandNote {
+    pub midi: u8,
+    pub beats: f32,
+    /// 0 = no fingering.
+    pub finger: u8,
+    pub staff: usize,
+}
+
+/// One onset divided into the learner's notes and the app's. Aligned with `Score::onsets()`;
+/// either list may be empty.
+#[derive(Clone, Debug)]
+pub struct HandOnset {
+    pub start: f32,
+    pub yours: Vec<HandNote>,
+    pub app: Vec<HandNote>,
+}
+
+impl HandOnset {
+    /// The keys the learner must press, sorted and without duplicates.
+    pub fn midis(&self) -> Vec<u8> {
+        let mut v: Vec<u8> = self.yours.iter().map(|n| n.midi).collect();
+        v.sort();
+        v.dedup();
+        v
+    }
+}
+
+/// Divide a score by staff. A score without two hands is all the learner's. A key that both
+/// hands strike together belongs to the learner.
+pub fn split_hands(score: &Score, choice: HandChoice) -> Vec<HandOnset> {
+    let choice = if score.two_handed() { choice } else { HandChoice::Both };
+    let mut out: Vec<HandOnset> = score.onsets().iter().map(|o| HandOnset { start: o.start, yours: vec![], app: vec![] }).collect();
+    for (si, st) in score.staves.iter().enumerate() {
+        let mut t = 0.0f32;
+        for e in &st.events {
+            if !e.is_rest() {
+                if let Some(o) = out.iter_mut().find(|o| (o.start - t).abs() < 0.001) {
+                    for (i, n) in e.notes.iter().enumerate() {
+                        let hn = HandNote { midi: n.midi() as u8, beats: e.beats, finger: e.finger(i), staff: si };
+                        if choice.plays(si) {
+                            o.yours.push(hn);
+                        } else {
+                            o.app.push(hn);
+                        }
+                    }
+                }
+            }
+            t += e.beats;
+        }
+    }
+    for o in &mut out {
+        let mine = o.midis();
+        o.app.retain(|n| !mine.contains(&n.midi));
+    }
+    out
 }
 
 #[derive(Clone, Debug)]
@@ -127,23 +236,35 @@ pub fn parse_events(clef: Clef, dsl: &str) -> Result<Vec<Event>, String> {
         let (rest, beats) = split_dur(tok)?;
         if clef == Clef::Rhythm {
             if rest == "r" {
-                out.push(Event { notes: vec![], beats });
+                out.push(Event { notes: vec![], beats, fingers: vec![] });
             } else if rest.is_empty() {
-                out.push(Event { notes: vec![SpelledNote::new(6, 0, 4)], beats });
+                out.push(Event { notes: vec![SpelledNote::new(6, 0, 4)], beats, fingers: vec![] });
             } else {
                 return Err(format!("bad rhythm token {tok:?}"));
             }
             continue;
         }
         if rest == "r" {
-            out.push(Event { notes: vec![], beats });
+            out.push(Event { notes: vec![], beats, fingers: vec![] });
             continue;
         }
         let mut notes = Vec::new();
+        let mut fingers = Vec::new();
         for p in rest.split('+') {
+            let (p, finger) = match p.split_once('^') {
+                Some((p, f)) => match f.parse::<u8>() {
+                    Ok(f @ 1..=5) => (p, f),
+                    _ => return Err(format!("bad finger {f:?} in {tok:?}")),
+                },
+                None => (p, 0),
+            };
             notes.push(SpelledNote::parse(p).ok_or_else(|| format!("bad pitch {p:?} in {tok:?}"))?);
+            fingers.push(finger);
         }
-        out.push(Event { notes, beats });
+        if fingers.iter().all(|&f| f == 0) {
+            fingers.clear();
+        }
+        out.push(Event { notes, beats, fingers });
     }
     Ok(out)
 }
@@ -179,14 +300,44 @@ impl Score {
 
     /// Build a single-staff score from a list of notes of equal length.
     pub fn from_notes(clef: Clef, notes: &[SpelledNote], beats: f32) -> Score {
-        let events = notes.iter().map(|&n| Event { notes: vec![n], beats }).collect();
+        let events = notes.iter().map(|&n| Event { notes: vec![n], beats, fingers: vec![] }).collect();
         Score { staves: vec![Staff { clef, events }], time: None, key: 0, pickup: 0.0 }
     }
 
     /// Build a single-staff score with one chord (block) per event.
     pub fn from_chords(clef: Clef, chords: &[Vec<SpelledNote>], beats: f32) -> Score {
-        let events = chords.iter().map(|c| Event { notes: c.clone(), beats }).collect();
+        let events = chords.iter().map(|c| Event { notes: c.clone(), beats, fingers: vec![] }).collect();
         Score { staves: vec![Staff { clef, events }], time: None, key: 0, pickup: 0.0 }
+    }
+
+    /// Assign fingerings to one staff's notes in written order (a chord takes one entry per
+    /// note, in the order written). Missing or 0 entries leave a note unfingered.
+    pub fn with_fingers(mut self, staff: usize, fingers: &[u8]) -> Score {
+        let mut it = fingers.iter().copied();
+        if let Some(st) = self.staves.get_mut(staff) {
+            for e in &mut st.events {
+                let v: Vec<u8> = e.notes.iter().map(|_| it.next().unwrap_or(0)).collect();
+                e.fingers = if v.iter().all(|&f| f == 0) { vec![] } else { v };
+            }
+        }
+        self
+    }
+
+    /// Flats or sharps, from the key signature or else the accidentals written; None = no say.
+    pub fn prefers_flats(&self) -> Option<bool> {
+        if self.key != 0 {
+            return Some(self.key < 0);
+        }
+        crate::music::flats_of(self.staves.iter().flat_map(|s| &s.events).flat_map(|e| &e.notes))
+    }
+
+    /// Two pitched staves that both have notes: the hands can be practised separately.
+    pub fn two_handed(&self) -> bool {
+        self.staves.len() == 2 && self.staves.iter().all(|s| s.clef != Clef::Rhythm && s.events.iter().any(|e| !e.is_rest()))
+    }
+
+    pub fn has_fingers(&self) -> bool {
+        self.staves.iter().any(|s| s.events.iter().any(|e| !e.fingers.is_empty()))
     }
 
     pub fn bar_len(&self) -> f32 {
@@ -240,11 +391,6 @@ impl Score {
         }
         out
     }
-
-    /// Does this score use flats in its key (for note naming)?
-    pub fn prefers_flats(&self) -> bool {
-        self.key < 0
-    }
 }
 
 #[cfg(test)]
@@ -285,6 +431,64 @@ mod tests {
         let r = parse_events(Clef::Rhythm, "et et et rst s").unwrap();
         assert_eq!(r.len(), 5);
         assert!(r[3].is_rest());
+    }
+
+    #[test]
+    fn fingers_parse_on_notes_and_chords() {
+        let e = parse_events(Clef::Treble, "E4^3q F#4^2et C4^1+E4^3+G4^5h. rq D4q C4^1+E4q").unwrap();
+        assert_eq!(e[0].fingers, vec![3]);
+        assert_eq!((e[1].finger(0), e[1].notes[0].midi()), (2, 66));
+        assert_eq!(e[2].fingers, vec![1, 3, 5]);
+        assert_eq!(e[2].beats, 3.0);
+        assert!(e[3].fingers.is_empty() && e[4].fingers.is_empty());
+        assert_eq!(e[5].fingers, vec![1, 0]);
+        for bad in ["E4^0q", "E4^6q", "E4^q", "E4q^1", "^3q"] {
+            assert!(parse_events(Clef::Treble, bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn unfingered_strings_parse_as_before() {
+        let dsl = "E4q E4q F4q G4q | C4+E4+G4h rq r e | Bb3q. F##4et C5h..";
+        let a = parse_events(Clef::Treble, dsl).unwrap();
+        assert!(a.iter().all(|e| e.fingers.is_empty()));
+        let f = parse_events(Clef::Treble, "E4^1q E4q").unwrap();
+        let p = parse_events(Clef::Treble, "E4q E4q").unwrap();
+        assert_eq!((&f[0].notes, f[0].beats), (&p[0].notes, p[0].beats));
+        let s = Score::new(Clef::Treble, "C4q E4+G4q rq D4q").with_fingers(0, &[1, 3, 5, 2]);
+        let ev = &s.staves[0].events;
+        assert_eq!((ev[0].finger(0), ev[1].fingers.clone(), ev[3].finger(0)), (1, vec![3, 5], 2));
+    }
+
+    #[test]
+    fn hands_split_by_staff() {
+        let s = Score::new(Clef::Treble, "E4^3q F4q G4h | rw").staff(Clef::Bass, "C3^5h rh | G3^1h C3h");
+        assert!(s.two_handed());
+        let both = split_hands(&s, HandChoice::Both);
+        assert_eq!(both.len(), s.onsets().len());
+        for (b, o) in both.iter().zip(s.onsets()) {
+            assert_eq!(b.midis(), o.midis());
+            assert!(b.app.is_empty());
+        }
+        let r = split_hands(&s, HandChoice::Right);
+        let l = split_hands(&s, HandChoice::Left);
+        assert_eq!(r[0].midis(), vec![64]);
+        assert_eq!(r[0].app[0].midi, 48);
+        assert_eq!((l[0].midis(), l[0].yours[0].finger, l[0].app[0].finger), (vec![48], 5, 3));
+        // beats 1 and 2 are the right hand only
+        assert!(l[1].yours.is_empty() && l[2].yours.is_empty());
+        // the last bar is the left hand only
+        assert!(r[3].yours.is_empty() && r[4].yours.is_empty());
+        for (a, b) in r.iter().zip(&l) {
+            assert_eq!(a.midis(), b.app.iter().map(|n| n.midi).collect::<Vec<_>>());
+        }
+        // one staff: nothing to split
+        let one = Score::new(Clef::Treble, "C4q D4q");
+        assert!(!one.two_handed());
+        assert!(split_hands(&one, HandChoice::Left).iter().all(|o| o.app.is_empty() && !o.yours.is_empty()));
+        // the same key in both hands is the learner's
+        let u = Score::new(Clef::Treble, "C4q").staff(Clef::Bass, "C4q");
+        assert!(split_hands(&u, HandChoice::Left)[0].app.is_empty());
     }
 
     #[test]
