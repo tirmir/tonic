@@ -40,10 +40,18 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 <key>LSMinimumSystemVersion</key><string>13.0</string>
 <key>NSHighResolutionCapable</key><true/>
 <key>NSMicrophoneUsageDescription</key><string>Tonic listens to your singing in SING mode to show how close each note is. Audio stays on this Mac and is never recorded.</string>
+<key>NSRemindersFullAccessUsageDescription</key><string>Tonic adds daily practice reminders to its own list and only changes that list.</string>
+<key>NSRemindersUsageDescription</key><string>Tonic adds daily practice reminders to its own list and only changes that list.</string>
 <key>NSPrincipalClass</key><string>NSApplication</string>
 </dict></plist>
 PLIST
-codesign --force --deep -s - "$APP"
+# A certificate keeps macOS permissions (Reminders, microphone) across rebuilds; ad-hoc signing
+# loses them every time. Uses TONIC_SIGN_ID if set ("-" forces ad-hoc), else the first Apple
+# Development certificate in the keychain, else ad-hoc.
+SIGN_ID="${TONIC_SIGN_ID:-$(security find-identity -v -p codesigning | awk '/"Apple Development:/ {print $2; exit}')}"
+SIGN_ID="${SIGN_ID:--}"
+codesign --force --deep -s "$SIGN_ID" "$APP"
+if [ "$SIGN_ID" = "-" ]; then echo "Signed ad-hoc: macOS will ask for permissions again after each build"; else echo "Signed with your Apple Development certificate"; fi
 rm -rf build_icon
 echo "Built $APP"
 

@@ -14,6 +14,10 @@ pub enum PlanAct {
     Review,
     /// The 3-minute finger warm-up.
     Warmup,
+    /// A SING & PLAY step.
+    SingStep(crate::singplay::At),
+    /// A song in the SING & PLAY player.
+    SingSong(String),
     /// Nothing to launch (e.g. no lesson left).
     None,
 }
@@ -34,11 +38,16 @@ pub struct Plan {
     pub warmup: PlanItem,
     pub lesson: PlanItem,
     pub review: PlanItem,
+    /// The SING & PLAY plan: only its step (`lesson`) and a song (`review`).
+    pub sing: bool,
 }
 
 impl Plan {
-    pub fn items(&self) -> [&PlanItem; 4] {
-        [&self.hands, &self.warmup, &self.lesson, &self.review]
+    pub fn items(&self) -> Vec<&PlanItem> {
+        if self.sing {
+            return vec![&self.lesson, &self.review];
+        }
+        vec![&self.hands, &self.warmup, &self.lesson, &self.review]
     }
     pub fn total_minutes(&self) -> u32 {
         self.items().iter().map(|i| i.minutes).sum()
@@ -66,8 +75,29 @@ pub fn split_minutes(goal: u32) -> (u32, u32, u32) {
     (w, goal - w - r, r)
 }
 
+/// The next SING & PLAY step, then a song.
+fn sing_plan(progress: &Progress, day: i64) -> Plan {
+    let goal = progress.settings.goal_minutes.max(5);
+    let song_min = (goal / 3).max(1);
+    let sp = &progress.singplay;
+    let song = crate::singplay::song_for_day(sp, day);
+    let lesson = match sp.next() {
+        Some(at) => PlanItem { label: "SING & PLAY", title: crate::singplay::step_name(at), minutes: goal - song_min, act: PlanAct::SingStep(at) },
+        None => PlanItem { label: "SING & PLAY", title: "Sing a song you know".into(), minutes: goal - song_min, act: PlanAct::SingSong(song.id.to_string()) },
+    };
+    // until the first chords are in, the song is for listening to
+    let ready = crate::singplay::missing(song, sp.shift(song.id), &sp.learned()).is_empty();
+    let title = if ready { song.title.to_string() } else { format!("{} (listen and hum)", song.title) };
+    let review = PlanItem { label: "SONG", title, minutes: song_min, act: PlanAct::SingSong(song.id.to_string()) };
+    let none = PlanItem { label: "", title: String::new(), minutes: 0, act: PlanAct::None };
+    Plan { hands: none.clone(), warmup: none, lesson, review, sing: true }
+}
+
 /// `day` is any number that changes daily (days since epoch) and rotates the choices.
 pub fn build(units: &[Unit], songs: &[Song], progress: &Progress, day: i64) -> Plan {
+    if progress.singplay.daily_plan {
+        return sing_plan(progress, day);
+    }
     let goal = progress.settings.goal_minutes.max(5);
     let hm = hands_minutes(goal);
     let (wm, lm, rm) = split_minutes(goal - hm);
@@ -117,7 +147,7 @@ pub fn build(units: &[Unit], songs: &[Song], progress: &Progress, day: i64) -> P
             }
         }
     };
-    Plan { hands, warmup, lesson, review }
+    Plan { hands, warmup, lesson, review, sing: false }
 }
 
 /// Notification (title, body) for the daily reminder.
@@ -127,6 +157,9 @@ pub fn message(plan: &Plan, minutes_today: u32, goal: u32, streak: u32) -> (Stri
         return ("Nice work today".to_string(), format!("Streak {}. See you tomorrow.", days));
     }
     let title = format!("{} minutes at the piano", goal);
+    if plan.sing {
+        return (title, format!("Today: Sing & Play, {} · then a song: {}", plan.lesson.title, plan.review.title));
+    }
     let body = format!("Today: {} · warm-up: {} min fingers + {} · then {}", plan.lesson.title, plan.hands.minutes, plan.warmup.title, plan.review.title);
     (title, body)
 }

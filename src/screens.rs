@@ -16,7 +16,8 @@ pub fn page(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
     }
     sa.show(ui, |ui| {
         egui::Frame::new().inner_margin(Margin { left: 40, right: 40, top: 32, bottom: 48 }).show(ui, |ui| {
-            ui.set_max_width(980.0);
+            // never wider than the window, or narrow windows clip the right edge
+            ui.set_max_width(ui.available_width().min(980.0));
             add(ui);
         });
     });
@@ -155,7 +156,7 @@ impl App {
                             ui.label(theme::title(&item.title, 17.0));
                         });
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let kind = if matches!(item.label, "LESSON" | "SONG" | "FREE PLAY") { PillKind::Accent } else { PillKind::Outline };
+                            let kind = if matches!(item.label, "LESSON" | "SONG" | "FREE PLAY" | "SING & PLAY") { PillKind::Accent } else { PillKind::Outline };
                             if Pill::new("START").small().kind(kind).width(90.0).show(ui).clicked() {
                                 plan_start = Some(item.act.clone());
                             }
@@ -569,6 +570,10 @@ impl App {
         let mut rm = self.progress.settings.reminder_min;
         let mut goal = self.progress.settings.goal_minutes;
         let mut rem_changed = false;
+        let mut iphone = self.progress.settings.iphone_reminders;
+        let mut iphone_toggled = false;
+        let mut iphone_retry = false;
+        let iphone_status = self.iphone_demo.clone().unwrap_or_else(crate::iphone::status);
         let mut send_test = false;
         let agent_ok = crate::agent::bundle_binary().is_some();
         let agent_in = crate::agent::installed();
@@ -691,7 +696,7 @@ impl App {
                         rem_changed = true;
                     }
                     ui.add_space(8.0);
-                    ui.add_enabled_ui(reminder, |ui| {
+                    ui.add_enabled_ui(reminder || iphone, |ui| {
                         if Pill::new("−").small().show(ui).on_hover_text("Hour earlier").clicked() {
                             rh = (rh + 23) % 24;
                             rem_changed = true;
@@ -717,7 +722,9 @@ impl App {
                     }
                 });
                 ui.add_space(6.0);
-                let note = if !reminder {
+                let note = if !reminder && iphone {
+                    "No notification from Tonic. The background agent stays, to top up the iPhone reminders."
+                } else if !reminder {
                     "No reminder. The background agent is removed."
                 } else if !agent_ok {
                     "The agent is installed only when Tonic runs from the app bundle (Tonic.app)."
@@ -727,6 +734,40 @@ impl App {
                     "Agent not installed yet."
                 };
                 ui.label(theme::muted(note).size(13.0));
+                ui.add_space(14.0);
+                theme::hairline(ui);
+                ui.add_space(14.0);
+                ui.label(caption("IPHONE REMINDERS"));
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if Pill::new(if iphone { "ON" } else { "OFF" }).selected(iphone).show(ui).clicked() {
+                        iphone = !iphone;
+                        iphone_toggled = true;
+                    }
+                    ui.label(theme::muted("Alerts your iPhone at the time above, even while this Mac sleeps.").size(13.0));
+                });
+                ui.add_space(6.0);
+                ui.label(theme::muted("Tonic adds a week of reminders to its own list in Apple Reminders, and iCloud syncs them. Use the same Apple Account on the Mac and iPhone, with Reminders switched on in iCloud on both.").size(13.0));
+                if iphone && reminder {
+                    ui.label(theme::muted("While this works, this Mac shows the Reminders alert at that time instead of Tonic's own notification.").size(13.0));
+                }
+                // when off there is only something to say if clearing up failed
+                if iphone || matches!(iphone_status, crate::iphone::Status::Error(_)) {
+                    use crate::iphone::Status;
+                    ui.add_space(8.0);
+                    ui.label(theme::body(&iphone_status.line()).size(13.0));
+                    let retry = match iphone_status {
+                        Status::Waiting => Some("ALLOW"),
+                        Status::Denied | Status::NoICloud | Status::Error(_) => Some("TRY AGAIN"),
+                        _ => None,
+                    };
+                    if let Some(label) = retry {
+                        ui.add_space(6.0);
+                        if Pill::new(label).small().show(ui).clicked() {
+                            iphone_retry = true;
+                        }
+                    }
+                }
             });
             ui.add_space(12.0);
             theme::card(ui, |ui| {
@@ -771,7 +812,8 @@ impl App {
                 let _ = std::process::Command::new(exe).arg("--remind-now").spawn();
             }
         }
-        if rem_changed {
+        let goal_changed = goal != self.progress.settings.goal_minutes;
+        if rem_changed || iphone_toggled {
             changed = true;
         }
         if changed {
@@ -784,19 +826,28 @@ impl App {
             s.volume = vol;
             s.midi_sound = midi_sound;
             s.names_default = names_default;
+            s.iphone_reminders = iphone;
             s.instrument_sampled = sampled;
             self.audio.set_sampled(sampled);
             self.audio.set_volume(vol);
             self.progress.save();
-            if rem_changed {
-                crate::agent::apply(reminder, rh, rm);
-                if reminder {
-                    crate::notify::request_authorization();
-                }
+            if rem_changed || iphone_toggled {
+                crate::agent::apply(reminder || iphone, rh, rm);
             }
+            if rem_changed && reminder {
+                crate::notify::request_authorization();
+            }
+            if rem_changed || iphone_toggled || goal_changed {
+                // only turning it on may show the permission prompt
+                crate::iphone::submit(&self.progress, iphone_toggled && iphone);
+            }
+        }
+        if iphone_retry {
+            crate::iphone::submit(&self.progress, true);
         }
         if do_reset {
             self.progress.reset();
+            crate::iphone::submit(&self.progress, false);
         }
         let _ = Rect::NOTHING;
     }

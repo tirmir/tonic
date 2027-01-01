@@ -691,6 +691,10 @@ impl TechState {
 
     /// Open a level ("level:3") or a warm-up by id.
     pub fn open_exercise(&mut self, id: &str, progress: &Progress) {
+        if let Some(i) = PEDALS.iter().position(|e| e.id == id) {
+            self.view = View::Pedal(Box::new(PedalRun::new(i, false)));
+            return;
+        }
         if let Some(n) = id.strip_prefix("level:").and_then(|n| n.parse::<u32>().ok()) {
             if let Some(i) = LEVELS.iter().position(|l| l.no == n) {
                 let rec = progress.technique.levels.get(&n).copied().unwrap_or_default();
@@ -1594,6 +1598,13 @@ mod tests {
 
     fn pedal(r: &PedalRun, at: f64, down: bool) -> PedalEvt {
         PedalEvt { down, at: r.origin + Duration::from_secs_f64(at), stand_in: false }
+    }
+
+    #[test]
+    fn a_pedal_exercise_opens_by_its_id() {
+        let mut t = TechState::default();
+        t.open_exercise("pedal:legato2", &Progress::default());
+        assert!(t.in_pedal());
     }
 
     #[test]

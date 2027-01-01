@@ -133,19 +133,48 @@ pub fn common_tones(a: &Chord, b: &Chord) -> Vec<String> {
     a.pcs.iter().filter(|p| b.pcs.contains(p)).map(|&p| pc_name(p, flats)).collect()
 }
 
+/// Left hand and right hand together: the lowest key is the chord's own note, and the keys
+/// above it make the whole chord, in any order and octave.
+pub fn bass_and_chord(keys: &[u8], want: &Chord) -> bool {
+    let Some(&low) = keys.iter().min() else { return false };
+    low % 12 == want.root && !want.pcs.is_empty() && want.pcs.iter().all(|&pc| keys.iter().any(|&k| k > low && k % 12 == pc))
+}
+
 /// What is under the fingers, and whether it makes the wanted chord (in any inversion).
 #[derive(Default, Clone)]
 pub struct Matcher {
     held: Vec<u8>,
     recent: Vec<(u8, f64)>,
+    /// How long a key let go still counts, when longer than `RECENT`.
+    window: f64,
 }
 
 impl Matcher {
+    /// A more forgiving matcher, for a learner who may be clicking the keys one by one.
+    pub fn forgiving(window: f64) -> Matcher {
+        Matcher { window, ..Default::default() }
+    }
+    fn recency(&self) -> f64 {
+        self.window.max(RECENT)
+    }
+    /// The keys held or only just let go.
+    fn keys(&self, t: f64) -> Vec<u8> {
+        let mut v = self.held.clone();
+        v.extend(self.recent.iter().filter(|r| t - r.1 < self.recency()).map(|r| r.0));
+        v.sort();
+        v.dedup();
+        v
+    }
+    /// The bass note under the whole chord (see `bass_and_chord`).
+    pub fn matches_bass(&self, t: f64, want: &Chord) -> bool {
+        bass_and_chord(&self.keys(t), want)
+    }
     /// Returns false when the key pressed is not a tone of `want`.
     pub fn press(&mut self, t: f64, midi: u8, want: &Chord) -> bool {
         self.held.retain(|&k| k != midi);
         self.held.push(midi);
-        self.recent.retain(|r| r.0 != midi && t - r.1 < RECENT);
+        let keep = self.recency();
+        self.recent.retain(|r| r.0 != midi && t - r.1 < keep);
         self.recent.push((midi, t));
         want.pcs.contains(&(midi % 12))
     }
@@ -157,7 +186,7 @@ impl Matcher {
         self.recent.clear();
     }
     pub fn matches(&self, t: f64, want: &Chord) -> bool {
-        let has = |pc: u8| self.held.iter().any(|k| k % 12 == pc) || self.recent.iter().any(|r| r.0 % 12 == pc && t - r.1 < RECENT);
+        let has = |pc: u8| self.held.iter().any(|k| k % 12 == pc) || self.recent.iter().any(|r| r.0 % 12 == pc && t - r.1 < self.recency());
         !want.pcs.is_empty() && want.pcs.iter().all(|&pc| has(pc))
     }
 }
@@ -230,13 +259,24 @@ pub struct InTime {
     pub hit: Vec<Option<bool>>,
     wrong: Vec<bool>,
     keys: Matcher,
+    /// The left hand's bass note is wanted too.
+    bass: bool,
+    /// The slot of the last key, when a new chord starts from a clean slate.
+    at: Option<usize>,
 }
 
 impl InTime {
     pub fn new(set: Vec<Voicing>) -> InTime {
         let slots = schedule(set.len());
         let n = slots.len();
-        InTime { set, slots, hit: vec![None; n], wrong: vec![false; n], keys: Matcher::default() }
+        InTime { set, slots, hit: vec![None; n], wrong: vec![false; n], keys: Matcher::default(), bass: false, at: None }
+    }
+    /// A run of one speed: the starting chord, then `changes` changes of `beats` beats.
+    /// `window` is in the same seconds as `press`.
+    pub fn steady(set: Vec<Voicing>, beats: u32, changes: usize, bass: bool, window: f64) -> InTime {
+        let n = changes + 1;
+        let slots: Vec<Slot> = (0..n).map(|i| Slot { chord: i % set.len().max(1), start: (i as u32 * beats) as f64, beats }).collect();
+        InTime { set, slots, hit: vec![None; n], wrong: vec![false; n], keys: Matcher::forgiving(window), bass, at: Some(0) }
     }
     pub fn end(&self) -> f64 {
         self.slots.last().map(|s| s.start + s.beats as f64).unwrap_or(0.0)
@@ -248,6 +288,10 @@ impl InTime {
     pub fn press(&mut self, t: f64, beat: f64, midi: u8) {
         let Some(i) = self.slot_at(beat) else { return };
         let want = &self.set[self.slots[i].chord].chord;
+        if self.at.is_some_and(|at| at != i) {
+            self.keys.next();
+            self.at = Some(i);
+        }
         let ok = self.keys.press(t, midi, want);
         if self.hit[i].is_some() {
             return;
@@ -255,7 +299,8 @@ impl InTime {
         if !ok {
             self.wrong[i] = true;
         }
-        if beat <= self.slots[i].start + LATE_BEATS && self.keys.matches(t, want) {
+        let made = if self.bass { self.keys.matches_bass(t, want) } else { self.keys.matches(t, want) };
+        if beat <= self.slots[i].start + LATE_BEATS && made {
             self.hit[i] = Some(!self.wrong[i]);
         }
     }
@@ -343,6 +388,41 @@ mod tests {
         r.advance(10.0);
         assert_eq!(r.hit[2], Some(false));
         assert_eq!(r.score(4), (1, 8));
+    }
+
+    #[test]
+    fn any_inversion_counts_with_the_bass_underneath() {
+        let am = parse_chord("Am").unwrap();
+        for right in [[57u8, 60, 64], [60, 64, 69], [64, 69, 72]] {
+            let mut keys = vec![45u8];
+            keys.extend(right);
+            assert!(bass_and_chord(&keys, &am), "{keys:?}");
+            assert!(!bass_and_chord(&right, &am), "no bass: {right:?}");
+        }
+        // the wrong note at the bottom, or the bass with half a chord
+        assert!(!bass_and_chord(&[48, 57, 60, 64], &am));
+        assert!(!bass_and_chord(&[45, 60, 64], &am));
+        assert!(!bass_and_chord(&[], &am));
+        // on the computer keys both hands fit in one octave
+        assert!(bass_and_chord(&[60, 64, 67, 72], &parse_chord("C").unwrap()));
+    }
+
+    #[test]
+    fn a_steady_run_wants_both_hands_and_forgets_the_last_chord() {
+        let mut r = InTime::steady(voicings(&set(&["C", "Am"])), 4, 3, true, 1.5);
+        assert_eq!((r.slots.len(), r.slots[3].start, r.slots[3].chord), (4, 12.0, 1));
+        for m in [36, 60, 64, 67] {
+            r.press(0.0, 0.0, m);
+            r.release(m);
+        }
+        assert_eq!(r.hit[0], Some(true));
+        // the right hand alone is not enough, even with C's bass only just let go
+        for m in [60, 64, 69] {
+            r.press(4.0, 4.0, m);
+        }
+        assert_eq!(r.hit[1], None);
+        r.press(4.5, 4.5, 45);
+        assert_eq!(r.hit[1], Some(true));
     }
 
     #[test]

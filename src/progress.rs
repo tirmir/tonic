@@ -48,6 +48,8 @@ pub struct Settings {
     pub sing_intro_seen: bool,
     /// Show finger numbers on the staff, keyboard and waterfall.
     pub fingers: bool,
+    /// Write practice reminders to Apple Reminders so the iPhone alerts too.
+    pub iphone_reminders: bool,
 }
 
 impl Default for Settings {
@@ -64,6 +66,7 @@ impl Default for Settings {
             instrument_sampled: false,
             sing_intro_seen: false,
             fingers: true,
+            iphone_reminders: false,
         }
     }
 }
@@ -120,6 +123,9 @@ pub struct Progress {
     /// Dated results for the PROGRESS screen and best chord changes.
     #[serde(default)]
     pub history: crate::history::History,
+    /// SING & PLAY: steps done, the key kept for each song and the daily plan switch.
+    #[serde(default)]
+    pub singplay: crate::singplay::SingPlayProgress,
     /// Song id to best results per hand choice.
     pub song_hands: BTreeMap<String, HandBest>,
     #[serde(skip)]
@@ -219,6 +225,7 @@ impl Progress {
         self.sight = Default::default();
         self.exams = Default::default();
         self.hilton = Default::default();
+        self.singplay = Default::default();
         self.technique = Default::default();
         self.history = Default::default();
         self.save();
@@ -318,6 +325,7 @@ mod tests {
         assert_eq!(p.settings.theme_mode, ThemeMode::System);
         assert!(p.settings.reminder);
         assert_eq!(p.settings.goal_minutes, 15);
+        assert!(!p.settings.iphone_reminders);
         assert!(p.is_done("1.1"));
     }
     #[test]

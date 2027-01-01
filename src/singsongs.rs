@@ -37,6 +37,8 @@ pub struct SingSong {
     pub by: &'static str,
     /// Key taught, original key and any capo/transpose hint.
     pub key_note: &'static str,
+    /// The key the chart is written in ("C", "Am"): what TRANSPOSE moves from.
+    pub key: &'static str,
     pub bpm: f32,
     pub time: (u8, u8),
     pub blurb: &'static str,
@@ -60,6 +62,7 @@ pub const SONGS: &[SingSong] = &[
         title: "Jana Gana Mana",
         by: "Tune by Rabindranath Tagore (1911)",
         key_note: "KEY OF C  ·  SA = C",
+        key: "C",
         bpm: 100.0,
         time: (4, 4),
         blurb: "A stately hymn-like tune that opens with a long run of one repeated note, then steps up and settles back home. This is the first line only.",
@@ -82,6 +85,7 @@ pub const SONGS: &[SingSong] = &[
         title: "Raghupati Raghava Raja Ram",
         by: "Traditional bhajan (Paluskar's tune)",
         key_note: "KEY OF C  ·  SA = C",
+        key: "C",
         bpm: 92.0,
         time: (4, 4),
         blurb: "The best-loved ram dhun: a gentle, devotional tune in the Desh family with a little rising lift in the middle. Even eighth notes make it easy to count.",
@@ -105,6 +109,7 @@ pub const SONGS: &[SingSong] = &[
         title: "Resham",
         by: "Nepathya",
         key_note: "TAUGHT IN G  ·  ORIGINAL A (OR B): TRANSPOSE DOWN 2",
+        key: "G",
         bpm: 100.0,
         time: (4, 4),
         blurb: "A folk-rock favourite built on three friendly chords that circle home. Strum it or hold it, and let the voice carry the tune.",
@@ -124,6 +129,7 @@ pub const SONGS: &[SingSong] = &[
         title: "Samjhi Baschu",
         by: "1974 AD",
         key_note: "TAUGHT IN D  ·  ORIGINAL E: TRANSPOSE DOWN 2",
+        key: "D",
         bpm: 80.0,
         time: (4, 4),
         blurb: "A rock ballad with one borrowed chord that gives it a wistful turn. Skip the B♭ and play G if it feels fiddly.",
@@ -141,6 +147,7 @@ pub const SONGS: &[SingSong] = &[
         title: "Yo Samjhine Man Chha",
         by: "Narayan Gopal",
         key_note: "TAUGHT IN C  ·  ORIGINAL E♭ (CAPO 3 ON C SHAPES)",
+        key: "C",
         bpm: 70.0,
         time: (4, 4),
         blurb: "A slow, tender ballad from the golden age of Nepali geet. Let each chord ring and breathe.",
@@ -159,6 +166,7 @@ pub const SONGS: &[SingSong] = &[
         title: "Phool Ko Aankha Ma",
         by: "Ani Choying Drolma",
         key_note: "TAUGHT IN C  ·  ORIGINAL C♯ OR D: TRANSPOSE DOWN 1-2",
+        key: "C",
         bpm: 70.0,
         time: (4, 4),
         blurb: "A quiet, flowing song for slow arpeggios. The C, D minor and G chords keep rocking back to rest.",
@@ -176,6 +184,7 @@ pub const SONGS: &[SingSong] = &[
         title: "Rail Garee",
         by: "Bipul Chettri",
         key_note: "TAUGHT IN G  ·  ORIGINAL KEY G",
+        key: "G",
         bpm: 100.0,
         time: (4, 4),
         blurb: "A travelling, strummy song on G, D and C, one chord to a bar. A good first one to keep steady.",
@@ -195,6 +204,7 @@ pub const SONGS: &[SingSong] = &[
         title: "Tum Hi Ho",
         by: "Arijit Singh (Aashiqui 2)",
         key_note: "TAUGHT IN A MINOR  ·  ORIGINAL F MINOR: TRANSPOSE UP 4",
+        key: "Am",
         bpm: 66.0,
         time: (4, 4),
         blurb: "A slow, big-hearted piano ballad. One chord to a bar, so there is time to listen.",
@@ -216,6 +226,7 @@ pub const SONGS: &[SingSong] = &[
         title: "Kal Ho Naa Ho",
         by: "Sonu Nigam (Shankar-Ehsaan-Loy)",
         key_note: "TAUGHT IN C  ·  ORIGINAL D♭: TRANSPOSE DOWN 1",
+        key: "C",
         bpm: 90.0,
         time: (4, 4),
         blurb: "A warm, flowing title song with a simple I-vi-IV feel. The modulating bridge is left out.",
@@ -237,6 +248,7 @@ pub const SONGS: &[SingSong] = &[
         title: "Pehla Nasha",
         by: "Udit Narayan & Sadhana Sargam (Jo Jeeta Wohi Sikandar)",
         key_note: "TAUGHT IN F  ·  ORIGINAL KEY F",
+        key: "F",
         bpm: 100.0,
         time: (4, 4),
         blurb: "A breezy, light 90s tune on F, C, D minor and B♭: the classic I-V-vi-IV set.",
@@ -256,6 +268,7 @@ pub const SONGS: &[SingSong] = &[
         title: "Tujhe Dekha To Yeh Jaana Sanam",
         by: "Kumar Sanu & Lata Mangeshkar (DDLJ)",
         key_note: "TAUGHT IN E MINOR (RELATIVE OF G)  ·  NO TRANSPOSING",
+        key: "Em",
         bpm: 70.0,
         time: (4, 4),
         blurb: "A sweeping romantic classic. Em, G, D and C are all you need.",
@@ -276,6 +289,7 @@ pub const SONGS: &[SingSong] = &[
         title: "Lag Ja Gale",
         by: "Lata Mangeshkar (Woh Kaun Thi)",
         key_note: "TAUGHT IN G  ·  ORIGINAL ABOUT A♭ (CAPO 1)",
+        key: "G",
         bpm: 66.0,
         time: (6, 8),
         blurb: "A slow, swaying waltz of a song in 6/8: count two big pulses to the bar and feel the lilt.",
@@ -294,6 +308,7 @@ pub const SONGS: &[SingSong] = &[
         title: "Kabira",
         by: "Tochi Raina & Arijit Singh (Yeh Jawaani Hai Deewani)",
         key_note: "TAUGHT IN C  ·  ORIGINAL D: TRANSPOSE DOWN 2",
+        key: "C",
         bpm: 80.0,
         time: (4, 4),
         blurb: "A gentle, open-hearted song. Simple triads and one suspended chord keep the feel.",
@@ -315,6 +330,7 @@ pub const SONGS: &[SingSong] = &[
         title: "Tum Itna Jo Muskura Rahe Ho",
         by: "Jagjit Singh (Arth)",
         key_note: "TAUGHT IN C  ·  ORIGINAL E♭ OR E: TRANSPOSE DOWN 3-4",
+        key: "C",
         bpm: 76.0,
         time: (4, 4),
         blurb: "A slow ghazal-style song that circles four chords. The intro here is only a suggestion.",
@@ -334,6 +350,7 @@ pub const SONGS: &[SingSong] = &[
         title: "Abhi Na Jao Chhod Kar",
         by: "Mohammed Rafi & Asha Bhosle (Hum Dono)",
         key_note: "TAUGHT IN C  ·  ORIGINAL E♭: TRANSPOSE DOWN 3",
+        key: "C",
         bpm: 76.0,
         time: (3, 4),
         blurb: "A tender duet in a gentle three. Mostly C, G and F, with a little D to lift the ending.",
@@ -357,6 +374,7 @@ pub const SONGS: &[SingSong] = &[
         title: "Tera Rasta Chhodoon Na",
         by: "Anusha Mani & Amitabh Bhattacharya (Chennai Express, 2013; Vishal-Shekhar)",
         key_note: "TAUGHT IN C  ·  ORIGINAL E: TRANSPOSE DOWN 4",
+        key: "C",
         bpm: 84.0,
         time: (4, 4),
         blurb: "A bright, steady pop song. A short hook opens it, then one four-chord loop carries the chorus.",
@@ -473,13 +491,18 @@ impl SingSong {
     }
 
     pub fn slots(&self) -> Vec<Slot> {
+        self.slots_in(0)
+    }
+
+    /// The chart moved by `shift` semitones.
+    pub fn slots_in(&self, shift: i8) -> Vec<Slot> {
         let mut out = Vec::new();
         let mut t = 0.0f32;
         let mut bar = 0usize;
         for (si, s) in self.sections.iter().enumerate() {
             for b in parse_bars(s.chords).unwrap_or_default() {
                 for (sym, beats) in b {
-                    if let Some(chord) = parse_chord(&sym) {
+                    if let Some(chord) = parse_chord(&crate::transpose::symbol(&sym, self, shift)) {
                         out.push(Slot { sect: si, start: t, beats, bar, chord });
                     }
                     t += beats;
@@ -508,18 +531,37 @@ impl SingSong {
         self.sect_spans().last().map(|s| s.end).unwrap_or(0.0)
     }
 
-    pub fn tonic_midi(&self) -> Option<i32> {
-        self.melody.as_ref().and_then(|m| SpelledNote::parse(m.sa)).map(|n| n.midi())
+    /// Sa of a traditional tune, moved with the key.
+    pub fn sa_note_in(&self, shift: i8) -> Option<SpelledNote> {
+        let sa = self.melody.as_ref().and_then(|m| SpelledNote::parse(m.sa))?;
+        Some(crate::transpose::note(sa, self, shift))
     }
 
     pub fn melody_score(&self) -> Option<Score> {
+        self.melody_score_in(0)
+    }
+
+    pub fn melody_score_in(&self, shift: i8) -> Option<Score> {
         let m = self.melody.as_ref()?;
-        Some(Score::new(Clef::Treble, m.dsl).time(self.time.0, self.time.1).key(m.key))
+        let mut sc = Score::new(Clef::Treble, m.dsl).time(self.time.0, self.time.1).key(m.key);
+        if shift != 0 {
+            sc.key = m.key + crate::transpose::fifths(self, shift) - crate::transpose::fifths(self, 0);
+            for e in &mut sc.staves[0].events {
+                for n in &mut e.notes {
+                    *n = crate::transpose::note(*n, self, shift);
+                }
+            }
+        }
+        Some(sc)
     }
 
     /// Melody (if any) over block chords on a bass staff: for the waterfall and for tests.
     pub fn full_score(&self) -> Score {
-        let slots = self.slots();
+        self.full_score_in(0)
+    }
+
+    pub fn full_score_in(&self, shift: i8) -> Score {
+        let slots = self.slots_in(shift);
         let chords: Vec<Event> = slots
             .iter()
             .map(|s| Event {
@@ -528,7 +570,7 @@ impl SingSong {
                 fingers: vec![],
             })
             .collect();
-        let mut sc = match self.melody_score() {
+        let mut sc = match self.melody_score_in(shift) {
             Some(sc) => sc,
             None => {
                 // a treble staff of rests so the chords sit on the left-hand side of the waterfall

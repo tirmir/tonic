@@ -3,6 +3,7 @@
 //! microphone meter (`mic` + `pitch`) shows how close the singing is.
 
 use crate::audio::{Action, Audio};
+use crate::changes::{self, Voicing};
 use crate::input::NoteEvt;
 use crate::lyrics::{self, Lyrics, Seg};
 use crate::mic::Mic;
@@ -10,7 +11,9 @@ use crate::perf;
 use crate::pitch::{self, Tally};
 use crate::sargam;
 use crate::score::Score;
+use crate::singplay::{self, At, SongDef};
 use crate::singsongs::{Group, SectSpan, SingSong, Slot};
+use crate::transpose;
 use crate::staff_view::{self, StaffOpts};
 use crate::theme::{self, caption, caption_col, pal, Pill, PillKind};
 use crate::waterfall::{self, WfData};
@@ -26,6 +29,10 @@ pub enum Pattern {
     Block,
     RootFifth,
     Arpeggio,
+    /// The chord on every beat.
+    Pulse,
+    /// The bass note on the strong beats, the chord between them.
+    BassThenChord,
 }
 
 impl Pattern {
@@ -34,6 +41,8 @@ impl Pattern {
             Pattern::Block => "BLOCK",
             Pattern::RootFifth => "ROOT · FIFTH · CHORD",
             Pattern::Arpeggio => "ARPEGGIO",
+            Pattern::Pulse => "PULSE",
+            Pattern::BassThenChord => "BASS, THEN CHORD",
         }
     }
     fn guide(self) -> &'static str {
@@ -41,6 +50,8 @@ impl Pattern {
             Pattern::Block => "PLAY ALL THE CHORD NOTES TOGETHER ON THE FIRST BEAT, AND LET THEM RING",
             Pattern::RootFifth => "ROOT ON BEAT 1, THE FIFTH ON BEAT 2, THEN THE WHOLE CHORD ON THE NEXT BEAT",
             Pattern::Arpeggio => "ROLL THE CHORD UP ONE NOTE AT A TIME, STARTING ON THE ROOT ON BEAT 1",
+            Pattern::Pulse => "THE CHORD ON EVERY BEAT, LIGHTLY",
+            Pattern::BassThenChord => "THE BASS NOTE ON THE STRONG BEAT, THE CHORD ON THE BEATS AFTER IT",
         }
     }
 }
@@ -49,6 +60,35 @@ impl Pattern {
 pub enum Hands {
     Left,
     Both,
+    /// The singer's way: one bass note on the left, the chord on the right.
+    BassChord,
+}
+
+/// The SING & PLAY step the player was opened for.
+struct Coach {
+    at: At,
+    def: SongDef,
+    /// Which section the step practises.
+    section: Option<usize>,
+    /// (passed, what to say) after a pass of the finish test.
+    result: Option<(bool, String)>,
+    /// What the learner said about their singing.
+    said: Option<bool>,
+    /// Passes heard since the step was opened.
+    played: bool,
+}
+
+/// What the player asks the app to do.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum CoachAct {
+    /// The step is done.
+    Done(At),
+    /// The singer lost the thread.
+    Lost(At),
+    /// Move on to the next step.
+    Next(At),
+    /// Open the key finder.
+    Range,
 }
 
 /// Immutable per-song data, shared cheaply with the UI code.
@@ -66,6 +106,10 @@ struct Data {
     full: Score,
     full_starts: Vec<f32>,
     sa: Option<i32>,
+    /// Sa with its proper spelling, e.g. "D♭".
+    sa_name: Option<String>,
+    /// The right hand's keys and fingers for each slot: one shape per chord.
+    right: Vec<Voicing>,
 }
 
 impl Data {
@@ -80,6 +124,7 @@ impl Data {
 #[derive(Clone, Default)]
 struct SlotSt {
     seen: u16,
+    keys: Vec<u8>,
     wrong: u32,
     first: Option<f64>,
 }
@@ -110,6 +155,25 @@ enum Pos {
 
 pub struct SingRun {
     d: Rc<Data>,
+    /// Semitones the song is moved by.
+    shift: i8,
+    shift_changed: bool,
+    /// The SING & PLAY view: no staff, both hands.
+    simple: bool,
+    coach: Option<Coach>,
+    acts: Vec<CoachAct>,
+    /// FIT MY VOICE is open.
+    fit_open: bool,
+    /// Chords the path has taught, when new ones should be shown before the run.
+    known: Option<Vec<&'static str>>,
+    /// That card has been seen or skipped.
+    met: bool,
+    follow: live::Follow,
+    was_live: bool,
+    /// The learner's comfortable range, when known.
+    pub voice: Option<(u8, u8)>,
+    /// Keys down now (for the bass note held under a new chord).
+    held: Vec<u8>,
     pub tempo_pct: f32,
     pub tempo: f32,
     pub ab: Option<(usize, usize)>,
@@ -156,24 +220,17 @@ pub struct SingRun {
     clear_ask: Option<Option<usize>>,
 }
 
-fn click_unit(song: &SingSong) -> f32 {
-    if song.time.1 == 8 && song.time.0 % 3 == 0 {
-        1.5
-    } else {
-        1.0
-    }
-}
-
-impl SingRun {
-    pub fn new(song: &'static SingSong, intro_seen: bool, load_lyrics: bool) -> SingRun {
-        let slots = song.slots();
+impl Data {
+    fn build(song: &'static SingSong, shift: i8) -> Data {
+        let slots = song.slots_in(shift);
         let spans = song.sect_spans();
         let total = song.total_beats();
         let bl = song.bar_len();
         let nbars = (total / bl).round() as usize;
         let bars: Vec<(f32, f32)> = (0..nbars).map(|i| (i as f32 * bl, (i + 1) as f32 * bl)).collect();
-        let melody = song.melody_score();
-        let sa = song.tonic_midi();
+        let melody = song.melody_score_in(shift);
+        let sa_note = song.sa_note_in(shift);
+        let sa = sa_note.map(|n| n.midi());
         let mut mel_notes = Vec::new();
         let (mut sargam_txt, mut letter_txt) = (Vec::new(), Vec::new());
         if let Some(m) = &melody {
@@ -190,14 +247,55 @@ impl SingRun {
                 t += e.beats;
             }
         }
-        let full = song.full_score();
+        let full = song.full_score_in(shift);
         let full_starts = full.onsets().iter().map(|o| o.start).collect();
+        // one shape for each chord, each close to the one before it
+        let mut symbols: Vec<String> = Vec::new();
+        for s in &slots {
+            let sym = s.chord.name.replace('♭', "b").replace('♯', "#");
+            if !symbols.contains(&sym) {
+                symbols.push(sym);
+            }
+        }
+        let shapes = changes::voicings(&symbols);
+        let right = slots.iter().filter_map(|s| shapes.iter().find(|v| v.chord.name == s.chord.name).cloned()).collect();
+        Data { song, slots, spans, bars, total, melody, mel_notes, sargam_txt, letter_txt, full, full_starts, sa, sa_name: sa_note.map(|n| n.pc_name()), right }
+    }
+}
+
+/// The left hand's note for a chord: in the octave below the chords.
+pub fn bass_key(root: u8) -> u8 {
+    36 + root % 12
+}
+
+fn click_unit(song: &SingSong) -> f32 {
+    if song.time.1 == 8 && song.time.0 % 3 == 0 {
+        1.5
+    } else {
+        1.0
+    }
+}
+
+impl SingRun {
+    pub fn new(song: &'static SingSong, intro_seen: bool, load_lyrics: bool) -> SingRun {
+        let d = Data::build(song, 0);
         let names: Vec<&str> = song.sections.iter().map(|s| s.name).collect();
         let lyrics = if load_lyrics { lyrics::load(song.id).map(|l| l.fitted(&names)).unwrap_or_else(|| Lyrics::blank(song.id, &names)) } else { Lyrics::blank(song.id, &names) };
-        let n = slots.len();
-        let d = Rc::new(Data { song, slots, spans, bars, total, melody, mel_notes, sargam_txt, letter_txt, full, full_starts, sa });
+        let n = d.slots.len();
         SingRun {
-            d,
+            d: Rc::new(d),
+            shift: 0,
+            shift_changed: false,
+            simple: false,
+            coach: None,
+            acts: vec![],
+            fit_open: false,
+            known: None,
+            met: false,
+            follow: Default::default(),
+            was_live: false,
+            voice: None,
+            held: vec![],
             tempo_pct: 100.0,
             tempo: song.bpm,
             ab: None,
@@ -237,6 +335,108 @@ impl SingRun {
             paste_split: None,
             clear_ask: None,
         }
+    }
+
+    // ------------------------------------------------------------------ SING & PLAY, keys
+
+    /// The player for a SING & PLAY step: no staff, bass and chord, one section looped.
+    pub fn coached(at: At, def: SongDef, song: &'static SingSong, shift: i8, ease: u32, load_lyrics: bool) -> SingRun {
+        let mut r = SingRun::new(song, true, load_lyrics);
+        r.set_shift(shift, None);
+        r.shift_changed = false;
+        r.simple = true;
+        r.hands = if def.bass { Hands::BassChord } else { Hands::Left };
+        r.pattern = def.pattern;
+        // a finish test keeps its speed; practice starts slower after a lost thread
+        let pct = if singplay::is_finish(at) { def.tempo } else { def.tempo.saturating_sub(ease).max(40) };
+        r.tempo_pct = pct as f32;
+        r.tempo = (song.bpm * r.tempo_pct / 100.0).round();
+        let section = def.section.and_then(|n| r.d.spans.iter().position(|s| s.name == n));
+        if let Some(i) = section {
+            let s = &r.d.spans[i];
+            r.ab = Some((s.first_bar, s.first_bar + s.bars - 1));
+        }
+        r.fit_open = matches!(singplay::get(at).kind, singplay::Kind::Fit(_));
+        r.coach = Some(Coach { at, def, section, result: None, said: None, played: false });
+        r
+    }
+
+    /// The SING & PLAY view for a song outside any step.
+    pub fn simple_view(&mut self) {
+        self.simple = true;
+        self.show_intro = false;
+        self.hands = Hands::BassChord;
+    }
+
+    /// Snapshots: FIT MY VOICE open.
+    pub fn snapshot_fit(&mut self) {
+        self.fit_open = true;
+    }
+
+    /// Move the song to another key. Any run in progress starts again.
+    pub fn set_shift(&mut self, shift: i8, audio: Option<&Audio>) {
+        let shift = shift.clamp(-transpose::RANGE, transpose::RANGE);
+        if shift == self.shift {
+            return;
+        }
+        if let Some(a) = audio {
+            self.stop(a);
+        }
+        self.shift = shift;
+        self.shift_changed = true;
+        self.met = false;
+        self.d = Rc::new(Data::build(self.d.song, shift));
+        self.reset();
+    }
+
+    /// The new key, once after it changes, to be remembered.
+    pub fn take_shift_change(&mut self) -> Option<i8> {
+        std::mem::take(&mut self.shift_changed).then_some(self.shift)
+    }
+
+    pub fn take_acts(&mut self) -> Vec<CoachAct> {
+        std::mem::take(&mut self.acts)
+    }
+
+    pub fn coached_step(&self) -> Option<At> {
+        self.coach.as_ref().map(|c| c.at)
+    }
+
+    /// Whether the written music is on screen: never in the SING & PLAY view.
+    pub fn shows_staff(&self) -> bool {
+        !self.simple && self.d.melody.is_some()
+    }
+
+    /// Dots and finger numbers for the keys of both hands.
+    pub fn dock_hints(&self) -> Vec<(u8, u8)> {
+        let Some(i) = self.now_slot().filter(|_| self.simple && self.hands == Hands::BassChord) else { return vec![] };
+        let v = &self.d.right[i];
+        let mut out = vec![(bass_key(self.d.slots[i].chord.root), 5)];
+        out.extend(v.midis.iter().copied().zip(v.fingers.iter().copied()));
+        out
+    }
+
+    /// A finished pass of the finish test.
+    fn judge_test(&mut self, hits: u32, total: u32) {
+        let range = self.ab;
+        let pct = self.tempo_pct;
+        let Some(c) = &mut self.coach else { return };
+        c.played = true;
+        if !singplay::is_finish(c.at) {
+            return;
+        }
+        let want = c.section.map(|i| (self.d.spans[i].first_bar, self.d.spans[i].first_bar + self.d.spans[i].bars - 1));
+        let score = format!("{hits} of {total} chords clean");
+        c.result = Some(if range != want {
+            (false, format!("{score}. For the test, play {}.", c.section.map(|i| format!("the {} loop", self.d.spans[i].name)).unwrap_or_else(|| "the whole song, with no loop".into())))
+        } else if pct + 0.5 < c.def.tempo as f32 {
+            (false, format!("{score}. The test needs {}% speed or faster.", c.def.tempo))
+        } else if hits * 100 < total * singplay::PASS_PCT {
+            (false, format!("{score}. The test needs 8 in 10: slow down to {}%, or practise the hard bar.", c.def.tempo))
+        } else {
+            self.acts.push(CoachAct::Done(c.at));
+            (true, format!("{score}. Stage {} is done.", c.at.0 + 1))
+        });
     }
 
     pub fn perf_report(&self) -> Option<&perf::Report> {
@@ -339,7 +539,13 @@ impl SingRun {
 
     // ------------------------------------------------------------------ control
 
+    /// Show any chords beyond `known` before the run.
+    pub fn meet_first(&mut self, known: Vec<&'static str>) {
+        self.known = Some(known);
+    }
+
     fn reset(&mut self) {
+        self.follow = Default::default();
         let n = self.d.slots.len();
         self.st = vec![SlotSt::default(); n];
         self.res = vec![None; n];
@@ -356,6 +562,7 @@ impl SingRun {
         audio.all_off();
         self.clock = None;
         self.listen = None;
+        self.follow = Default::default();
     }
 
     fn set_pct(&mut self, pct: f32, audio: &Audio) {
@@ -415,8 +622,35 @@ impl SingRun {
                 out.push((at + dur, Action::Off(n)));
             }
         };
+        // bass and chord: the bass note rings under whatever the right hand does
+        let bass = [bass_key(slot.chord.root)];
+        let right = (self.hands == Hands::BassChord).then(|| self.d.slots.iter().position(|s| s.start == slot.start).map(|i| self.d.right[i].midis.as_slice())).flatten();
+        if right.is_some() && self.pattern != Pattern::BassThenChord {
+            on(t, &bass, len * 0.95);
+        }
+        let m = right.unwrap_or(m);
+        let cu = click_unit(self.d.song);
+        let units = (slot.beats / cu).round().max(1.0) as usize;
         match self.pattern {
             Pattern::Block => on(t, m, len * 0.95),
+            Pattern::Pulse => {
+                for k in 0..units {
+                    on(t + k as f64 * cu as f64 * spb, m, cu as f64 * spb * 0.7);
+                }
+            }
+            Pattern::BassThenChord => {
+                let per_bar = (self.d.song.bar_len() / cu).round() as usize;
+                for k in 0..units {
+                    let in_bar = (((slot.start + k as f32 * cu) % self.d.song.bar_len()) / cu).round() as usize;
+                    let strong = k == 0 || per_bar == 4 && in_bar == 2;
+                    let at = t + k as f64 * cu as f64 * spb;
+                    match (strong, right) {
+                        (true, Some(_)) => on(at, &bass, cu as f64 * spb * 0.9),
+                        (true, None) => on(at, &slot.chord.midis[..1], cu as f64 * spb * 0.9),
+                        (false, _) => on(at, m, cu as f64 * spb * 0.6),
+                    }
+                }
+            }
             Pattern::RootFifth => {
                 on(t, &m[..1], spb * 0.9);
                 if slot.beats >= 2.0 {
@@ -518,9 +752,14 @@ impl SingRun {
 
     pub fn on_events(&mut self, evts: &[NoteEvt]) {
         for e in evts {
-            if !e.down || e.is_tap() {
+            if e.is_tap() {
                 continue;
             }
+            self.held.retain(|&k| k != e.midi);
+            if !e.down {
+                continue;
+            }
+            self.held.push(e.midi);
             self.note(e);
         }
     }
@@ -550,17 +789,35 @@ impl SingRun {
         let d = self.d.clone();
         let chord = &d.slots[i].chord;
         let pc = e.midi % 12;
+        let both = self.hands == Hands::BassChord;
+        let held = &self.held;
         let st = &mut self.st[i];
         match chord.pcs.iter().position(|&p| p == pc) {
             Some(bit) => {
                 st.seen |= 1 << bit;
                 st.first.get_or_insert(rel);
                 let full = (1u16 << chord.pcs.len()) - 1;
-                if st.seen & full == full {
+                st.keys.push(e.midi);
+                let made = if both {
+                    let mut keys = st.keys.clone();
+                    keys.extend(held.iter().copied());
+                    keys.sort();
+                    keys.dedup();
+                    changes::bass_and_chord(&keys, chord)
+                } else {
+                    st.seen & full == full
+                };
+                if made {
                     self.res[i] = Some(st.wrong == 0);
                     self.feedback = Some((format!("✓ {}", chord.name), true));
                 } else {
-                    self.feedback = Some((format!("{}: now the rest of the chord", chord.name), true));
+                    let short = chord.name.trim_end_matches(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit());
+                    let msg = if both && st.seen & full == full {
+                        format!("{}: now {short} on its own, low down, with the left hand", chord.name)
+                    } else {
+                        format!("{}: now the rest of the chord", chord.name)
+                    };
+                    self.feedback = Some((msg, true));
                 }
             }
             None => {
@@ -594,6 +851,7 @@ impl SingRun {
         self.report = Some(perf::evaluate(&ctx, &played));
         self.passes += 1;
         self.last_pass = Some((hits, (end - first) as u32));
+        self.judge_test(hits, (end - first) as u32);
         if final_pass {
             self.done = true;
             self.finished_flag = true;
@@ -618,6 +876,11 @@ impl SingRun {
                     let now_pass = (el / (len as f64 * spb)).floor() as u32;
                     if now_pass > c.pass {
                         self.finish_pass(false);
+                        // a passed test ends there
+                        if self.coach.as_ref().is_some_and(|k| k.result.as_ref().is_some_and(|r| r.0)) {
+                            self.stop(audio);
+                            return;
+                        }
                         c.pass = now_pass;
                         self.clock = Some(c);
                     }
@@ -736,6 +999,11 @@ impl SingRun {
     pub fn dock_keys(&self) -> Vec<(u8, String)> {
         let Some(i) = self.now_slot() else { return vec![] };
         let mut v = Vec::new();
+        if self.hands == Hands::BassChord {
+            v.push((bass_key(self.d.slots[i].chord.root), String::new()));
+            v.extend(self.d.right[i].midis.iter().map(|&m| (m, String::new())));
+            return v;
+        }
         for &m in &self.d.slots[i].chord.midis {
             v.push((m, String::new()));
             if self.hands == Hands::Both {
@@ -774,14 +1042,17 @@ impl SingRun {
         if let Some(b) = running_at {
             let (first, _) = self.slot_range();
             let _ = first;
+            // in a looped part, beats count from the start of the part
+            let b = b.max(self.range().0);
             let i = self.d.slots.iter().position(|s| s.start + s.beats > b).unwrap_or(0);
             for k in 0..i {
                 self.res[k] = Some(k % 5 != 3);
             }
             let spb = Self::spb(self.tempo);
             // fake clock: the run started `b` beats ago (after the count-in)
-            let t0 = Instant::now().checked_sub(Duration::from_secs_f64(b as f64 * spb + 0.0)).unwrap_or_else(Instant::now);
-            self.clock = Some(Clock { t0, count_in: 0.0, bpm: self.tempo, lo: 0.0, len: None, pass: 0 });
+            let (lo, hi) = self.range();
+            let t0 = Instant::now().checked_sub(Duration::from_secs_f64((b - lo).max(0.0) as f64 * spb)).unwrap_or_else(Instant::now);
+            self.clock = Some(Clock { t0, count_in: 0.0, bpm: self.tempo, lo, len: self.ab.map(|_| hi - lo), pass: 0 });
         }
         if lyrics_demo {
             let names: Vec<&str> = self.d.song.sections.iter().map(|s| s.name).collect();
@@ -791,10 +1062,24 @@ impl SingRun {
             let c: Vec<String> = self.d.slots.iter().filter(|s| s.sect == sect).take(4).map(|s| s.chord.name.clone()).collect();
             let m = |i: usize| c.get(i).cloned().unwrap_or_else(|| "C".to_string());
             l.sections[sect].text = format!("[{}]la la la la [{}]la la la\n[{}]la la la la [{}]la la la", m(0), m(1), m(2), m(3));
+            if self.simple {
+                // every part gets four lines, to show how many fit
+                for (si, sec) in l.sections.iter_mut().enumerate() {
+                    let c: Vec<String> = self.d.slots.iter().filter(|s| s.sect == si).map(|s| s.chord.name.clone()).collect();
+                    let line = |k: usize| format!("[{}]la la la la [{}]la la la", c[(2 * k) % c.len()], c[(2 * k + 1) % c.len()]);
+                    sec.text = (0..4).map(line).collect::<Vec<_>>().join("\n");
+                }
+            }
             self.lyrics = l.clone();
             self.draft = l;
         }
         self.editing = editing;
+    }
+
+    /// Snapshot helper: pretend LISTEN is `beat` beats in.
+    pub fn snapshot_listen(&mut self, beat: f32) {
+        self.clock = None;
+        self.listen = Some(ListenClock { t0: Instant::now(), beat0: beat, bpm: self.tempo, len: None });
     }
 
     /// Snapshot helper: pretend the microphone hears `hz`.
@@ -889,7 +1174,8 @@ impl SingRun {
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 2.0;
                 let cap = if self.d.song.group == Group::Traditional { "SING ALONG  ·  INDIA & NEPAL" } else { "CHORD CHART  ·  SING FROM MEMORY" };
-                ui.label(caption(cap));
+                let step = self.coach.as_ref().map(|c| format!("SING & PLAY  ·  STAGE {}  ·  {}", c.at.0 + 1, singplay::get(c.at).title));
+                ui.label(caption(step.as_deref().unwrap_or(cap)));
                 ui.label(theme::title(self.d.song.title, 20.0));
             });
         });
@@ -901,6 +1187,10 @@ impl SingRun {
         let ctx = ui.ctx().clone();
         self.tick(&ctx, audio);
         let _ = names;
+        if self.is_live() {
+            self.was_live = true;
+            return self.ui_live(ui, audio);
+        }
         let avail = ui.available_width();
         let w = (avail - 48.0).min(if self.wf { 980.0 } else { 800.0 });
         let pad = ((avail - w) / 2.0).max(0.0);
@@ -908,6 +1198,9 @@ impl SingRun {
         let mut sa = egui::ScrollArea::vertical().id_salt(("sing", id)).auto_shrink([false, false]);
         if let Some(o) = ui.data(|d| d.get_temp::<f32>(egui::Id::NULL.with("snap_scroll"))) {
             sa = sa.vertical_scroll_offset(o);
+        } else if std::mem::take(&mut self.was_live) {
+            // back from a run: the instructions and the result are at the top
+            sa = sa.vertical_scroll_offset(0.0);
         }
         sa.show(ui, |ui| {
             ui.horizontal_top(|ui| {
@@ -922,7 +1215,216 @@ impl SingRun {
         });
     }
 
+    /// The SING & PLAY view: the chord, the beat, the words and the keys.
+    fn ui_simple(&mut self, ui: &mut Ui, audio: &Audio) {
+        let unmet = self.unmet();
+        if !self.met && !self.done && !unmet.is_empty() {
+            return self.ui_meet(ui, audio, &unmet);
+        }
+        self.ui_coach(ui, audio);
+        if self.fit_open {
+            ui.add_space(8.0);
+            self.ui_fit(ui, audio);
+        }
+        ui.add_space(8.0);
+        let cur = self.now_slot();
+        self.ui_now(ui, cur);
+        ui.add_space(8.0);
+        self.ui_transport(ui, audio);
+        // the words come before the settings, so they are on screen while playing
+        ui.add_space(8.0);
+        self.ui_lyrics(ui, cur);
+        ui.add_space(8.0);
+        self.ui_tools(ui, audio);
+        if self.sing {
+            ui.add_space(8.0);
+            ui.label(caption("HEADPHONES HELP: THE PIANO'S SOUND LEAKS INTO THE MICROPHONE"));
+            self.ui_mic(ui);
+        }
+        ui.add_space(10.0);
+        self.ui_chart(ui, audio);
+    }
+
+    fn ui_coach(&mut self, ui: &mut Ui, audio: &Audio) {
+        let p = pal();
+        let Some(c) = &self.coach else { return };
+        let (at, def, result, said, played) = (c.at, c.def, c.result.clone(), c.said, c.played);
+        let step = singplay::get(at);
+        let test = singplay::is_finish(at);
+        let (mut kept, mut lost, mut next, mut keep) = (false, false, false, false);
+        let listen_only = at.1 == 0 && matches!(step.kind, singplay::Kind::Song(_)) && at.0 == 5;
+        theme::card(ui, |ui| {
+            theme::rich_paragraph(ui, step.how, 14.5);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(caption_col("VOICE", p.accent));
+                ui.label(theme::body(step.voice).size(14.0));
+            });
+            if test {
+                ui.label(caption(&format!("THE TEST  ·  8 IN 10 CHORDS CLEAN AT {}% SPEED OR FASTER", def.tempo)));
+            }
+            if let Some((ok, msg)) = &result {
+                ui.label(theme::title(if *ok { "PASSED" } else { "NOT YET" }, 15.0).color(if *ok { p.text } else { p.accent }));
+                ui.label(theme::body(msg));
+            }
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                if self.fit_open && matches!(step.kind, singplay::Kind::Fit(_)) {
+                    keep = Pill::new("KEEP THIS KEY").small().kind(PillKind::Accent).show(ui).clicked();
+                } else {
+                    ui.label(caption(if listen_only { "HOW DID THE HUMMING GO?" } else { "HOW DID THE SINGING GO?" }));
+                    kept = Pill::new("I KEPT SINGING").small().selected(said == Some(true)).show(ui).clicked();
+                    lost = Pill::new("I LOST IT").small().selected(said == Some(false)).show(ui).clicked();
+                }
+                let passed = result.as_ref().is_some_and(|r| r.0);
+                if passed || said == Some(true) && !test {
+                    next = Pill::new("NEXT STEP ▶").small().kind(PillKind::Accent).show(ui).clicked();
+                } else if said == Some(false) && !test {
+                    next = Pill::new("NEXT STEP ANYWAY").small().show(ui).clicked();
+                }
+            });
+            if said == Some(false) {
+                ui.label(theme::muted("That is normal. Slow down, loop one section, or make the hands simpler. Keep the voice going and catch the next chord.").size(13.0));
+            } else if said == Some(true) && test && !played {
+                ui.label(theme::muted("Good. Now play it through for the test.").size(13.0));
+            }
+        });
+        if keep {
+            self.acts.push(CoachAct::Done(at));
+            self.acts.push(CoachAct::Next(at));
+        }
+        if kept {
+            // singing is never a gate, and never passes a chord test either
+            if !test {
+                self.acts.push(CoachAct::Done(at));
+            }
+            self.set_said(true);
+        }
+        if lost {
+            self.acts.push(CoachAct::Lost(at));
+            self.set_said(false);
+            if !test {
+                self.set_pct(self.tempo_pct - 10.0, audio);
+                self.pattern = Pattern::Block;
+            }
+        }
+        if next {
+            self.acts.push(CoachAct::Next(at));
+        }
+    }
+
+    fn set_said(&mut self, v: bool) {
+        if let Some(c) = &mut self.coach {
+            c.said = Some(v);
+        }
+    }
+
+    /// TRANSPOSE: the key now, up and down, and the way to FIT MY VOICE.
+    fn ui_key(&mut self, ui: &mut Ui, audio: &Audio) {
+        let song = self.d.song;
+        let shift = self.shift;
+        let mut to = None;
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            ui.label(caption("KEY"));
+            if Pill::new("−").small().enabled(shift > -transpose::RANGE).show(ui).on_hover_text("A semitone lower").clicked() {
+                to = Some(shift - 1);
+            }
+            ui.label(theme::title(&transpose::key_name(song, shift), 16.0));
+            if Pill::new("+").small().enabled(shift < transpose::RANGE).show(ui).on_hover_text("A semitone higher").clicked() {
+                to = Some(shift + 1);
+            }
+            let note = if shift == 0 { "AS TAUGHT".to_string() } else { format!("{shift:+} FROM {}, THE KEY TAUGHT", transpose::key_name(song, 0)) };
+            ui.label(caption(&note));
+            if shift != 0 && Pill::new("BACK TO TAUGHT KEY").small().show(ui).clicked() {
+                to = Some(0);
+            }
+            if Pill::new("FIT MY VOICE").small().selected(self.fit_open).show(ui).clicked() {
+                self.fit_open = !self.fit_open;
+            }
+        });
+        if let Some(t) = to {
+            self.set_shift(t, Some(audio));
+        }
+    }
+
+    fn ui_fit(&mut self, ui: &mut Ui, audio: &Audio) {
+        let song = self.d.song;
+        let shift = self.shift;
+        let voice = self.voice;
+        let mut to = None;
+        let mut range = false;
+        let name = |s: i8| format!("{} ({:+})", transpose::key_name(song, s), s);
+        theme::card(ui, |ui| {
+            ui.label(caption_col("FIT MY VOICE", pal().text));
+            match (transpose::melody_range(song), voice) {
+                (Some(tune), Some(v)) => {
+                    let (best, fits) = transpose::fit(tune, v);
+                    let note = |m: u8| crate::music::midi_name(m as i32, false);
+                    let text = format!("The tune runs from {} to {}, and you are comfortable from {} to {}.", note(tune.0), note(tune.1), note(v.0), note(v.1));
+                    ui.label(theme::body(&text).size(14.0));
+                    ui.label(theme::muted(if fits { "Sing it in whichever octave is natural: this key sits inside your range." } else { "It is wider than your comfortable range. This key comes closest." }).size(13.0));
+                    if best != shift {
+                        if Pill::new(&format!("USE {}", name(best))).small().kind(PillKind::Accent).show(ui).clicked() {
+                            to = Some(best);
+                        }
+                    } else {
+                        ui.label(caption("YOU ARE IN THAT KEY NOW"));
+                    }
+                }
+                (Some(_), None) => {
+                    ui.label(theme::body("Find your comfortable range first, and Tonic can seat this tune inside it.").size(14.0));
+                    range = Pill::new("FIND MY RANGE").small().show(ui).clicked();
+                }
+                (None, _) => {
+                    ui.label(theme::body("Tonic has no melody for this song, so it cannot know how high it goes. Play a chord, sing or hum the highest line you know, then say how it felt.").size(14.0));
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        if Pill::new("TOO HIGH: GO DOWN").small().enabled(shift > -transpose::RANGE).show(ui).clicked() {
+                            to = Some(shift - 2);
+                        }
+                        if Pill::new("TOO LOW: GO UP").small().enabled(shift < transpose::RANGE).show(ui).clicked() {
+                            to = Some(shift + 2);
+                        }
+                        ui.label(caption("IF IT FEELS GOOD, LEAVE IT"));
+                    });
+                }
+            }
+            let near = transpose::easier_neighbour(song, shift);
+            if let Some(s) = near {
+                let (black, of) = transpose::black_chords(song, shift);
+                let (fewer, _) = transpose::black_chords(song, s);
+                ui.add_space(4.0);
+                ui.label(theme::body(&format!("{} is awkward for the hand: {black} of its {of} chords need black keys. {}, one step {}, needs them in {fewer}.", transpose::key_name(song, shift), transpose::key_name(song, s), if s < shift { "down" } else { "up" })).size(14.0));
+                if Pill::new(&format!("USE EASIER {}", name(s))).small().as_written().kind(PillKind::Accent).show(ui).clicked() {
+                    to = Some(s);
+                }
+            }
+            let easy: Vec<i8> = transpose::easiest(song, shift).into_iter().filter(|s| Some(*s) != near).collect();
+            if !easy.is_empty() {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    ui.label(caption("EASIER CHORDS NEARBY"));
+                    for s in easy {
+                        if Pill::new(&name(s)).small().as_written().show(ui).clicked() {
+                            to = Some(s);
+                        }
+                    }
+                });
+            }
+        });
+        if range {
+            self.acts.push(CoachAct::Range);
+        }
+        if let Some(t) = to {
+            self.set_shift(t, Some(audio));
+        }
+    }
+
     fn ui_main(&mut self, ui: &mut Ui, audio: &Audio) {
+        if self.simple {
+            return self.ui_simple(ui, audio);
+        }
         let p = pal();
         let d = self.d.clone();
         if self.show_intro {
@@ -943,6 +1445,12 @@ impl SingRun {
         self.ui_now(ui, cur);
         ui.add_space(8.0);
         self.ui_transport(ui, audio);
+        ui.add_space(6.0);
+        self.ui_key(ui, audio);
+        if self.fit_open {
+            ui.add_space(6.0);
+            self.ui_fit(ui, audio);
+        }
         ui.add_space(10.0);
 
         // staff with sargam under it
@@ -979,8 +1487,8 @@ impl SingRun {
                     self.sargam_on = false;
                 }
                 ui.add_space(4.0);
-                if let Some(sa) = d.sa {
-                    ui.label(caption(&format!("SA = {}  ·  ♭ KOMAL  ·  ♯ TIVRA", note_label(sa, false))));
+                if let Some(sa) = &d.sa_name {
+                    ui.label(caption(&format!("SA = {sa}  ·  ♭ KOMAL  ·  ♯ TIVRA")));
                 }
             });
             ui.add_space(8.0);
@@ -1042,7 +1550,7 @@ impl SingRun {
     fn ui_now(&mut self, ui: &mut Ui, cur: Option<usize>) {
         let p = pal();
         let d = self.d.clone();
-        let h = 118.0;
+        let h = if self.simple { 166.0 } else { 118.0 };
         let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), h), Sense::hover());
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, CornerRadius::same(18), p.surface);
@@ -1070,12 +1578,36 @@ impl SingRun {
                 let cell = 9.0;
                 let w = chord_width(ui, &s.chord.name, cell);
                 let x = rect.center().x - w / 2.0 - 30.0;
-                paint_chord_big(&painter, Pos2::new(x, rect.center().y - theme::dot_height(cell) / 2.0 - 2.0), &s.chord.name, cell, p.accent);
+                let lift = if self.simple { 24.0 } else { 2.0 };
+                paint_chord_big(&painter, Pos2::new(x, rect.center().y - theme::dot_height(cell) / 2.0 - lift), &s.chord.name, cell, p.accent);
                 // beats left in this chord, as dots
                 let n = s.beats.ceil() as usize;
                 for k in 0..n.min(8) {
                     let c = Pos2::new(rect.center().x - 30.0 - (n.min(8) as f32 - 1.0) * 6.0 + k as f32 * 12.0, rect.bottom() - 16.0);
-                    painter.circle_stroke(c, 2.6, Stroke::new(1.0, p.line));
+                    if !self.simple {
+                        painter.circle_stroke(c, 2.6, Stroke::new(1.0, p.line));
+                    }
+                }
+                if self.simple {
+                    // bigger beat dots, filling as the chord goes by, and what each hand plays
+                    let gone = match pos {
+                        Pos::At(b) => (b - s.start).floor() as i32 + 1,
+                        _ => 0,
+                    };
+                    for k in 0..n.min(8) {
+                        let c = Pos2::new(rect.center().x - 30.0 - (n.min(8) as f32 - 1.0) * 10.0 + k as f32 * 20.0, rect.bottom() - 40.0);
+                        if (k as i32) < gone {
+                            painter.circle_filled(c, 5.5, p.accent);
+                        } else {
+                            painter.circle_stroke(c, 5.0, Stroke::new(1.0, p.muted));
+                        }
+                    }
+                    if self.hands == Hands::BassChord {
+                        let flats = d.flats(cur.unwrap());
+                        let keys: Vec<String> = d.right[cur.unwrap()].midis.iter().map(|&m| note_label(m as i32, flats)).collect();
+                        let left = note_label(bass_key(s.chord.root) as i32, flats);
+                        theme::paint_label(&painter, Pos2::new(rect.center().x - 30.0, rect.bottom() - 18.0), Align2::CENTER_CENTER, &format!("LEFT HAND {left}   ·   RIGHT HAND {}", keys.join(" ")), 11.0, p.text);
+                    }
                 }
                 // next chord
                 if let Some(ni) = self.next_slot(cur.unwrap()) {
@@ -1091,7 +1623,13 @@ impl SingRun {
                 }
             }
             _ => {
-                theme::paint_label(&painter, Pos2::new(rect.center().x, rect.center().y), Align2::CENTER_CENTER, if self.done { "ALL DONE. SCROLL DOWN FOR YOUR RESULT" } else { "PRESS START" }, 13.0, p.muted);
+                // the simple view has no report below, so the count goes here
+                let text = match (self.done, self.simple, self.last_pass) {
+                    (true, true, Some((hit, of))) => format!("ALL DONE. {hit} OF {of} CHORDS ON TIME"),
+                    (true, _, _) => "ALL DONE. SCROLL DOWN FOR YOUR RESULT".to_string(),
+                    _ => "PRESS START".to_string(),
+                };
+                theme::paint_label(&painter, Pos2::new(rect.center().x, rect.center().y), Align2::CENTER_CENTER, &text, 13.0, p.muted);
             }
         }
         let _ = (first, end);
@@ -1104,6 +1642,17 @@ impl SingRun {
         let sect_name = d.spans.get(sect_idx).map(|s| s.name).unwrap_or("");
         if self.editing {
             self.ui_lyric_editor(ui);
+            return;
+        }
+        if self.simple && self.lyrics.text_for(sect_name).trim().is_empty() {
+            ui.horizontal(|ui| {
+                ui.label(theme::muted(&format!("No words for {} yet: add your own here.", sect_name)).size(14.0));
+                if Pill::new("EDIT LYRICS").small().show(ui).clicked() {
+                    self.draft = self.lyrics.clone();
+                    self.editing = true;
+                    self.lyric_note = None;
+                }
+            });
             return;
         }
         theme::card(ui, |ui| {
@@ -1124,7 +1673,7 @@ impl SingRun {
                 ui.add_space(2.0);
                 ui.label(caption("IN THE EDITOR, [AM] MARKERS OVER A WORD SHOW CHORDS AND KEEP THE LINE IN TIME"));
             } else {
-                let lines = lyrics::parse(&text);
+                let lines = self.lyric_lines(sect_name);
                 let sect_slots: Vec<&Slot> = d.slots.iter().filter(|s| s.sect == sect_idx).collect();
                 let local = cur.and_then(|i| sect_slots.iter().position(|s| std::ptr::eq(*s, &d.slots[i])));
                 let now_line = local.and_then(|k| lyrics::current_line(&lines, &sect_slots, k));
@@ -1139,7 +1688,7 @@ impl SingRun {
                         Some(_) => 1,
                         None => 0,
                     };
-                    draw_lyric_line(ui, segs, w, state);
+                    draw_lyric_line(ui, segs, w, state, false);
                 }
                 if now_line.is_none() && lines.iter().flatten().any(|s| s.chord.is_some()) {
                     ui.add_space(4.0);
@@ -1159,6 +1708,9 @@ impl SingRun {
             ui.label(caption("MY LYRICS  ·  ONE BOX PER SECTION"));
             ui.add_space(2.0);
             ui.label(theme::muted("Type or paste your own words. Put a chord in square brackets, like [Am], right before the word it falls on. It is saved on this Mac only.").size(13.0));
+            if self.shift != 0 {
+                ui.label(theme::muted(&format!("Write the chords as in {}, the key taught. They move with the song.", transpose::key_name(self.d.song, 0))).size(13.0));
+            }
             ui.add_space(8.0);
             // PASTE ALL: egui has no clipboard read, so the paste arrives as a Cmd+V into this box
             ui.horizontal(|ui| {
@@ -1384,7 +1936,7 @@ impl SingRun {
             if Pill::new("CLICK").small().selected(self.click).show(ui).clicked() {
                 self.click = !self.click;
             }
-            if Pill::new("WATERFALL").small().selected(self.wf).show(ui).clicked() {
+            if !self.simple && Pill::new("WATERFALL").small().selected(self.wf).show(ui).clicked() {
                 self.wf = !self.wf;
             }
             if Pill::new("SING").small().selected(self.sing).show(ui).on_hover_text("Use the microphone to check your singing").clicked() {
@@ -1440,21 +1992,29 @@ impl SingRun {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             ui.label(caption("CHORD STYLE"));
-            for pt in [Pattern::Block, Pattern::RootFifth, Pattern::Arpeggio] {
+            let styles: &[Pattern] = if self.simple { &[Pattern::Block, Pattern::Pulse, Pattern::BassThenChord, Pattern::Arpeggio] } else { &[Pattern::Block, Pattern::RootFifth, Pattern::Arpeggio] };
+            for &pt in styles {
                 if Pill::new(pt.label()).small().selected(self.pattern == pt).show(ui).clicked() {
                     self.pattern = pt;
                 }
             }
             ui.add_space(8.0);
             ui.label(caption("HANDS"));
-            if Pill::new("LEFT HAND").small().selected(self.hands == Hands::Left).show(ui).clicked() {
+            if self.simple && Pill::new("BASS + CHORD").small().selected(self.hands == Hands::BassChord).show(ui).clicked() {
+                self.hands = Hands::BassChord;
+            }
+            if Pill::new(if self.simple { "CHORD ONLY" } else { "LEFT HAND" }).small().selected(self.hands == Hands::Left).show(ui).clicked() {
                 self.hands = Hands::Left;
             }
-            if Pill::new("BOTH HANDS").small().selected(self.hands == Hands::Both).show(ui).clicked() {
+            if !self.simple && Pill::new("BOTH HANDS").small().selected(self.hands == Hands::Both).show(ui).clicked() {
                 self.hands = Hands::Both;
             }
         });
         ui.label(caption(self.pattern.guide()));
+        if self.simple {
+            ui.add_space(4.0);
+            self.ui_key(ui, audio);
+        }
     }
 
     fn ui_mic(&mut self, ui: &mut Ui) {
@@ -1479,10 +2039,11 @@ impl SingRun {
             let mid = Pos2::new(rect.center().x, rect.center().y);
             let half = (rect.width() * 0.5 - 150.0).clamp(80.0, 230.0);
             // note read-out on the left
+            let flats = self.shift != 0 && transpose::prefers_flats(d.song, self.shift);
             let (note_txt, svara_txt) = match sung {
                 Some((hz, _)) => {
                     let (n, _) = pitch::nearest_note(hz);
-                    (note_label(n, false), d.sa.map(|sa| sargam::label_for(n, sa)).unwrap_or_default())
+                    (note_label(n, flats), d.sa.map(|sa| sargam::label_for(n, sa)).unwrap_or_default())
                 }
                 None => ("—".to_string(), String::new()),
             };
@@ -1534,13 +2095,15 @@ impl SingRun {
 
 /// One lyric line with chord markers drawn small and red above the words that follow them.
 /// `state`: 0 = plain, 1 = dimmed (not the current line), 2 = current line.
-fn draw_lyric_line(ui: &mut Ui, segs: &[Seg], width: f32, state: u8) {
+/// `big`: sized to be read from a piano bench.
+fn draw_lyric_line(ui: &mut Ui, segs: &[Seg], width: f32, state: u8, big: bool) -> Rect {
     let p = pal();
     let has_chords = segs.iter().any(|s| s.chord.is_some());
     let text_col = if state == 1 { p.muted } else { p.text };
-    let font = FontId::new(21.0, egui::FontFamily::Proportional);
-    let cfont = FontId::new(11.0, theme::label_family());
-    let row_h = if has_chords { 40.0 } else { 26.0 };
+    let (size, csize, tall, short, drop) = if big { (28.0, 17.0, 56.0, 36.0, 21.0) } else { (21.0, 11.0, 40.0, 26.0, 15.0) };
+    let font = FontId::new(size, egui::FontFamily::Proportional);
+    let cfont = FontId::new(csize, theme::label_family());
+    let row_h = if has_chords { tall } else { short };
     // lay out words so long lines wrap
     let mut items: Vec<(f32, usize, std::sync::Arc<egui::Galley>, Option<std::sync::Arc<egui::Galley>>)> = Vec::new();
     let mut x = 14.0f32;
@@ -1568,11 +2131,19 @@ fn draw_lyric_line(ui: &mut Ui, segs: &[Seg], width: f32, state: u8) {
         if let Some(cg) = cg {
             painter.galley(Pos2::new(rect.left() + x, y + 2.0), cg, p.accent);
         }
-        let ty = y + if has_chords { 15.0 } else { 0.0 };
+        let ty = y + if has_chords { drop } else { 0.0 };
         painter.galley(Pos2::new(rect.left() + x, ty), g, text_col);
     }
+    rect
 }
+
+#[path = "sing_live.rs"]
+mod live;
 
 fn cg_width(g: &Option<std::sync::Arc<egui::Galley>>) -> f32 {
     g.as_ref().map(|c| c.size().x + 6.0).unwrap_or(0.0)
 }
+
+#[cfg(test)]
+#[path = "sing_tests.rs"]
+mod tests;

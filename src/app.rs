@@ -18,6 +18,8 @@ use std::time::{Duration, Instant};
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Screen {
     Today,
+    /// Chords and voice together: the path in `singplay`.
+    SingPlay,
     Course,
     Practice,
     Technique,
@@ -37,8 +39,9 @@ pub enum Screen {
     Progress,
 }
 
-pub const NAV: [(Screen, &str); 8] = [
+pub const NAV: [(Screen, &str); 9] = [
     (Screen::Today, "TODAY"),
+    (Screen::SingPlay, "SING & PLAY"),
     (Screen::Course, "COURSE"),
     (Screen::Practice, "PRACTICE"),
     (Screen::Technique, "TECHNIQUE"),
@@ -54,6 +57,10 @@ pub enum Act {
     Song(String),
     /// Sing-along song (id from `singsongs`).
     Sing(String),
+    /// A step of the SING & PLAY path.
+    SingStep(crate::singplay::At),
+    /// A song in the SING & PLAY player, outside any step.
+    SingSong(String),
     Review,
     Sight(u8),
     Nav(Screen),
@@ -95,6 +102,7 @@ pub struct App {
     pub exam: crate::exam_ui::ExamState,
     pub tech: crate::technique_ui::TechState,
     pub changes: crate::changes_ui::ChangesState,
+    pub singplay: crate::singplay_ui::SingPlayState,
     pub ear: crate::ear_ui::EarState,
     pub improv: crate::improv_ui::ImprovState,
     /// Keys lit on the keyboard by playback (takes, compositions).
@@ -105,6 +113,8 @@ pub struct App {
     pub hilton_tab: bool,
     /// Snapshot scenes: vertical scroll offset for page().
     pub snap_scroll: Option<f32>,
+    /// Snapshot scenes: the iPhone reminders status to show.
+    pub iphone_demo: Option<crate::iphone::Status>,
     pub snap: Option<Snap>,
     pub applied_mode: Option<ThemeMode>,
     // practice-time tracking
@@ -153,10 +163,13 @@ impl App {
         let units = curriculum::all_units();
         if !snapshot_mode {
             let st = &progress.settings;
-            crate::agent::ensure(st.reminder, st.reminder_hour, st.reminder_min);
+            // the agent also tops up the iPhone reminders
+            crate::agent::ensure(st.reminder || st.iphone_reminders, st.reminder_hour, st.reminder_min);
             if st.reminder {
                 crate::notify::request_authorization();
             }
+            crate::iphone::start(&cc.egui_ctx);
+            crate::iphone::submit(&progress, false);
         }
         let snap = snapshot.map(|dir| Snap {
             dir,
@@ -171,9 +184,11 @@ impl App {
                 "light_piano", "light_piano_notes", "light_circle", "light_explorer", "light_metronome", "light_glossary", "light_settings", "light_done",
                 "review_run", "sight_run", "sight_result", "light_review_run", "light_sight_run", "light_sight_result",
                 "piano_take", "song_wf", "compose", "piano_take_list", "compose_lower", "light_piano_take", "light_song_wf", "light_compose", "light_piano_take_list", "light_compose_lower",
-                "exam_picker", "exam_alto", "exam_tenor", "exam_result", "exam_review", "light_exam_picker", "light_exam_alto", "light_exam_tenor", "light_exam_result", "light_exam_review", "settings_instrument", "light_settings_instrument", "practice_exams", "light_practice_exams", "triplets", "light_triplets",
+                "exam_picker", "exam_alto", "exam_tenor", "exam_result", "exam_review", "light_exam_picker", "light_exam_alto", "light_exam_tenor", "light_exam_result", "light_exam_review", "settings_instrument", "light_settings_instrument", "iphone_off", "iphone_waiting", "iphone_denied", "iphone_noicloud", "iphone_synced", "iphone_error", "light_iphone_off", "light_iphone_waiting", "light_iphone_denied", "light_iphone_noicloud", "light_iphone_synced", "light_iphone_error", "practice_exams", "light_practice_exams", "triplets", "light_triplets",
                 "hilton", "hilton_lower", "hilton_step", "hilton_elise", "light_hilton", "light_hilton_lower", "light_hilton_step", "light_hilton_elise",
                 "song_fingers", "light_song_fingers", "song_left", "light_song_left", "song_right", "light_song_right", "scale", "light_scale", "scale_play", "light_scale_play", "levels_1", "light_levels_1", "levels_2", "light_levels_2", "levels_3", "light_levels_3", "levels_4", "light_levels_4", "levels_5", "light_levels_5", "levels_6", "light_levels_6", "levels_7", "light_levels_7", "levels_8", "light_levels_8", "levels_9", "light_levels_9", "song_l1", "light_song_l1", "song_l3", "light_song_l3", "song_l6", "light_song_l6", "song_cards", "light_song_cards", "song_cards_low", "light_song_cards_low", "song_hand_result", "light_song_hand_result",
+                "sp_path", "sp_path_low", "sp_path_plan", "sp_today_plan", "sp_find", "sp_cards", "sp_bass", "sp_hold", "sp_drill", "sp_drill_result", "sp_range", "sp_read", "sp_pedal", "sp_songs", "sp_stage_done", "sp_player", "sp_player_low", "sp_listen", "sp_transposed", "sp_fit", "sp_fit_melody", "sp_finish", "sp_finish_passed", "sp_key_songbook", "sp_run_plain", "sp_run_late", "sp_run_listen", "sp_run_sing", "sp_stopped", "sp_meet", "sp_meet_song",
+                "light_sp_path", "light_sp_path_low", "light_sp_path_plan", "light_sp_today_plan", "light_sp_find", "light_sp_cards", "light_sp_bass", "light_sp_hold", "light_sp_drill", "light_sp_drill_result", "light_sp_range", "light_sp_read", "light_sp_pedal", "light_sp_songs", "light_sp_stage_done", "light_sp_player", "light_sp_player_low", "light_sp_listen", "light_sp_transposed", "light_sp_fit", "light_sp_fit_melody", "light_sp_finish", "light_sp_finish_passed", "light_sp_key_songbook", "light_sp_run_plain", "light_sp_run_late", "light_sp_run_listen", "light_sp_run_sing", "light_sp_stopped", "light_sp_meet", "light_sp_meet_song",
                 "songbook_sing", "songbook_famous", "sing_trad", "sing_trad_wf", "sing_famous", "sing_lyrics_edit", "sing_intro", "sing_done", "sing_trad_low", "sing_famous_low", "light_sing_trad_low", "light_songbook_sing", "light_songbook_famous", "light_sing_trad", "light_sing_famous", "light_sing_lyrics_edit", "light_sing_done",
             ]),
             i: 0,
@@ -212,12 +227,14 @@ impl App {
             exam: Default::default(),
             tech: Default::default(),
             changes: Default::default(),
+            singplay: Default::default(),
             ear: Default::default(),
             improv: Default::default(),
             extra_held: vec![],
             dock_fingers: vec![],
             hilton_tab: false,
             snap_scroll: None,
+            iphone_demo: None,
             snap,
         }
     }
@@ -262,7 +279,41 @@ impl App {
     pub fn start_sing(&mut self, id: &str) {
         if let Some(song) = crate::singsongs::find(id) {
             let seen = self.progress.settings.sing_intro_seen;
-            self.sing = Some(Box::new(crate::sing::SingRun::new(song, seen, self.snap.is_none())));
+            let mut r = crate::sing::SingRun::new(song, seen, self.snap.is_none());
+            r.set_shift(self.progress.singplay.shift(id), None);
+            r.take_shift_change();
+            self.sing = Some(Box::new(r));
+        }
+    }
+
+    /// A song step of the SING & PLAY path.
+    pub fn start_sing_step(&mut self, at: crate::singplay::At) {
+        use crate::singplay::{Kind, SongDef};
+        let def = match crate::singplay::get(at).kind {
+            Kind::Song(d) => d,
+            Kind::Fit(song) => SongDef { song, section: None, tempo: 70, bass: true, pattern: crate::sing::Pattern::Block },
+            _ => return,
+        };
+        if let Some(song) = crate::singsongs::find(def.song) {
+            let sp = &self.progress.singplay;
+            let mut r = crate::sing::SingRun::coached(at, def, song, sp.shift(def.song), sp.ease(at), self.snap.is_none());
+            // stage 7 ends in a key of the learner's own, which may bring new chords
+            if at.0 == 6 && crate::singplay::is_finish(at) {
+                r.meet_first(sp.learned());
+            }
+            self.sing = Some(Box::new(r));
+        }
+    }
+
+    /// Any song in the SING & PLAY view: bass and chord, no staff.
+    pub fn start_sing_simple(&mut self, id: &str) {
+        if let Some(song) = crate::singsongs::find(id) {
+            let mut r = crate::sing::SingRun::new(song, true, self.snap.is_none());
+            r.simple_view();
+            r.set_shift(self.progress.singplay.shift(id), None);
+            r.take_shift_change();
+            r.meet_first(self.progress.singplay.learned());
+            self.sing = Some(Box::new(r));
         }
     }
 
@@ -273,6 +324,8 @@ impl App {
             PlanAct::Song(id) => Some(Act::Song(id.clone())),
             PlanAct::Review => Some(Act::Review),
             PlanAct::Warmup => Some(Act::Warmup),
+            PlanAct::SingStep(at) => Some(Act::SingStep(*at)),
+            PlanAct::SingSong(id) => Some(Act::SingSong(id.clone())),
             PlanAct::None => Some(Act::Nav(Screen::Piano)),
         }
     }
@@ -295,9 +348,16 @@ impl App {
                 self.changes.home();
             }
             self.ear.leave();
+            self.singplay.home();
         }
         match a {
             Act::Sing(id) => self.start_sing(&id),
+            Act::SingStep(at) => self.open_singplay_step(at),
+            Act::SingSong(id) => {
+                self.screen = Screen::SingPlay;
+                self.runner = None;
+                self.start_sing_simple(&id);
+            }
             Act::Lesson(id) => self.start_lesson(&id),
             Act::Drill(id) => self.start_drill(&id),
             Act::Song(id) => self.start_song(&id),
@@ -392,6 +452,7 @@ impl App {
                         || self.improv.playing() && since(self.last_interact) < IDLE_RUNNER
                         || self.last_note.map(|t| since(t) < IDLE_PIANO).unwrap_or(false)
                 }
+                None if self.screen == Screen::SingPlay => self.singplay.running() || self.last_note.map(|t| since(t) < IDLE_PIANO).unwrap_or(false),
                 None if self.screen == Screen::Exam => self.exam.phase == crate::exam_ui::Phase::Paper && since(self.last_interact) < IDLE_RUNNER,
                 None => self.screen == Screen::Piano && self.last_note.map(|t| since(t) < IDLE_PIANO).unwrap_or(false),
             };
@@ -400,8 +461,15 @@ impl App {
             let whole = self.acc_secs.floor();
             if whole >= 1.0 {
                 self.acc_secs -= whole;
+                let goal = self.progress.settings.goal_minutes * 60;
+                let before = self.progress.secs_today();
                 self.progress.add_active_secs(whole as u32);
                 self.dirty = true;
+                if before < goal && self.progress.secs_today() >= goal {
+                    // saved first, so the 9 PM run sees it too
+                    self.flush();
+                    crate::iphone::submit(&self.progress, false);
+                }
             }
             // keep frames coming once a second even without input
             ctx.request_repaint_after(Duration::from_secs(1));
@@ -471,6 +539,9 @@ impl App {
         if pedals.iter().any(|e| !e.stand_in) && !self.progress.technique.pedal_seen {
             self.progress.technique.pedal_seen = true;
             self.dirty = true;
+        }
+        if self.runner.is_none() && self.sing.is_none() && self.screen == Screen::SingPlay && self.singplay.on_events(&events, &mut self.progress) {
+            self.singplay_saved();
         }
         if self.runner.is_none() && self.sing.is_none() {
             match self.screen {
@@ -666,6 +737,7 @@ impl App {
                     RunKind::Lesson => {
                         let id = r.lesson.id.clone();
                         self.progress.complete(&id);
+                        crate::iphone::submit(&self.progress, false);
                     }
                     RunKind::Drill(id) => {
                         let key = format!("drill:{}", id);
@@ -781,6 +853,10 @@ impl App {
         let mut close = false;
         let (lo, hi) = r.dock_range();
         let show = r.dock_keys();
+        let keys = r.dock_hints();
+        let hints: Vec<u8> = keys.iter().map(|k| k.0).collect();
+        self.dock_fingers = if self.progress.settings.fingers { keys } else { vec![] };
+        r.voice = self.progress.singplay.low.zip(self.progress.singplay.high);
         let flats = r.prefer_flats();
         let wf = r.wf_frame(lo, hi, 150.0);
         let mut wf_click: Option<usize> = None;
@@ -792,10 +868,11 @@ impl App {
                     let mut hook = |ui: &mut Ui| {
                         wf_click = crate::waterfall::show(ui, d);
                     };
-                    self.dock_ex(ui, "dock", lo, hi, &show, &[], 110.0, flats, false, Some(&mut hook));
+                    self.dock_ex(ui, "dock", lo, hi, &show, &hints, 110.0, flats, false, Some(&mut hook));
                 }
-                None => self.dock(ui, "dock", lo, hi, &show, &[], 132.0, flats, true),
+                None => self.dock(ui, "dock", lo, hi, &show, &hints, 132.0, flats, true),
             });
+        self.dock_fingers.clear();
         if let Some(b) = wf_click {
             r.pick_bar(b, &self.audio);
         }
@@ -817,13 +894,135 @@ impl App {
             }
             self.progress.mark_today();
         }
+        let shift = r.take_shift_change();
+        let acts = r.take_acts();
+        let id = r.song().id;
         self.sing = Some(r);
+        if let Some(shift) = shift {
+            self.progress.singplay.set_shift(id, shift);
+            self.singplay_saved();
+        }
+        for a in acts {
+            self.sing_act(a);
+        }
         if close {
             self.close_sing();
         }
     }
 
+    fn sing_act(&mut self, a: crate::sing::CoachAct) {
+        use crate::sing::CoachAct;
+        match a {
+            CoachAct::Done(at) => {
+                self.progress.singplay.finish_step(at);
+                self.progress.mark_today();
+                self.singplay_saved();
+            }
+            CoachAct::Lost(at) => {
+                let n = self.progress.singplay.lost.entry(crate::singplay::step_id(at)).or_insert(0);
+                *n = n.saturating_add(1);
+                self.progress.save();
+            }
+            CoachAct::Next(at) => self.next_singplay_step(at),
+            CoachAct::Range => self.open_singplay_step((6, 1)),
+        }
+    }
+
     // ------------------------------------------------------------ snapshots
+
+    fn setup_singplay_scene(&mut self, scene: &str) {
+        self.screen = Screen::SingPlay;
+        self.snap_scroll = Some(0.0);
+        self.singplay.demo(scene, &mut self.progress, &self.audio);
+        match scene {
+            "sp_path_low" => self.snap_scroll = Some(620.0),
+            "sp_today_plan" => {
+                self.progress.singplay.daily_plan = true;
+                self.screen = Screen::Today;
+                self.snap_scroll = Some(330.0);
+            }
+            "sp_player" | "sp_player_low" => {
+                self.start_sing_step((5, 2));
+                if let Some(r) = &mut self.sing {
+                    r.snapshot(Some(21.0), true, false);
+                }
+                if scene == "sp_player_low" {
+                    self.snap_scroll = Some(420.0);
+                }
+            }
+            "sp_listen" => self.start_sing_step((5, 0)),
+            // running with no words, running late in a whole song, LISTEN, and SING switched on
+            "sp_run_plain" | "sp_run_late" | "sp_run_listen" | "sp_run_sing" | "sp_stopped" => {
+                self.start_sing_step((5, if scene == "sp_run_late" { 5 } else { 2 }));
+                if let Some(r) = &mut self.sing {
+                    let words = scene != "sp_run_plain";
+                    // the verse loop starts at beat 16
+                    let at = match scene {
+                        "sp_run_late" => Some(44.0),
+                        "sp_stopped" => None,
+                        _ => Some(25.0),
+                    };
+                    r.snapshot(at, words, false);
+                    if scene == "sp_run_listen" {
+                        r.snapshot_listen(29.0);
+                    }
+                    if scene == "sp_run_sing" {
+                        r.snapshot_sing(8.0, true, 72);
+                    }
+                }
+            }
+            "sp_meet" | "sp_meet_song" => {
+                for stage in 0..4 {
+                    for step in 0..crate::singplay::STAGES[stage].steps.len() {
+                        self.progress.singplay.finish_step((stage, step));
+                    }
+                }
+                self.progress.singplay.set_shift("tumitna", 1);
+                if scene == "sp_meet" {
+                    self.start_sing_step((6, 3));
+                } else {
+                    self.start_sing_simple("tumitna");
+                }
+            }
+            "sp_transposed" => {
+                self.progress.singplay.set_shift("tumitna", 1);
+                self.start_sing_step((6, 3));
+                if let Some(r) = &mut self.sing {
+                    r.snapshot(Some(18.0), true, false);
+                }
+            }
+            "sp_fit" => {
+                self.progress.singplay.set_shift("tumitna", 3);
+                self.start_sing_step((6, 2));
+            }
+            "sp_fit_melody" => {
+                self.progress.singplay.low = Some(45);
+                self.progress.singplay.high = Some(62);
+                self.start_sing_simple("jana");
+                if let Some(r) = &mut self.sing {
+                    r.voice = Some((45, 62));
+                    r.snapshot_fit();
+                }
+            }
+            "sp_finish" | "sp_finish_passed" => {
+                self.start_sing_step((5, 5));
+                if let Some(r) = &mut self.sing {
+                    if scene == "sp_finish_passed" {
+                        r.snapshot_done();
+                    }
+                }
+            }
+            "sp_key_songbook" => {
+                self.screen = Screen::Songbook;
+                self.progress.singplay.set_shift("raghupati", -2);
+                self.start_sing("raghupati");
+                if let Some(r) = &mut self.sing {
+                    r.show_intro = false;
+                }
+            }
+            _ => {}
+        }
+    }
 
     fn snapshot_step(&mut self, ctx: &egui::Context) {
         let Some(sn) = &mut self.snap else { return };
@@ -869,6 +1068,8 @@ impl App {
         self.audio.stop();
         self.input.clear_held();
         self.snap_scroll = None;
+        self.iphone_demo = None;
+        self.progress.settings.iphone_reminders = false;
         let light = scene.starts_with("light_");
         self.progress.settings.theme_mode = if light { ThemeMode::Light } else { ThemeMode::Dark };
         let scene = scene.trim_start_matches("light_");
@@ -881,7 +1082,11 @@ impl App {
         };
         self.tech.home();
         self.leave_improv();
+        self.sing = None;
+        self.singplay.home();
+        self.progress.singplay = Default::default();
         match scene {
+            s if s.starts_with("sp_") => self.setup_singplay_scene(s),
             s if s.starts_with("changes") => {
                 self.screen = Screen::Changes;
                 crate::progress_ui::seed_snapshot(&mut self.progress);
@@ -1035,6 +1240,20 @@ impl App {
                 self.comp = crate::compose_ui::CompState::demo();
             }
             "settings_instrument" => self.screen = Screen::Settings,
+            s if s.starts_with("iphone_") => {
+                use crate::iphone::Status;
+                self.screen = Screen::Settings;
+                self.snap_scroll = Some(520.0);
+                self.progress.settings.iphone_reminders = s != "iphone_off";
+                self.iphone_demo = Some(match s {
+                    "iphone_waiting" => Status::Waiting,
+                    "iphone_denied" => Status::Denied,
+                    "iphone_noicloud" => Status::NoICloud,
+                    "iphone_synced" => Status::Synced,
+                    "iphone_error" => Status::Error("The operation couldn’t be completed. The list could not be saved to this account.".into()),
+                    _ => Status::Off,
+                });
+            }
             "hilton" | "hilton_lower" => {
                 self.screen = Screen::Course;
                 self.hilton_tab = true;
@@ -1187,11 +1406,23 @@ impl eframe::App for App {
         } else if self.screen == Screen::Technique && self.tech.in_exercise() {
             self.technique_view(ui);
         } else {
+            // back from a pedal exercise or a chord drill that SING & PLAY opened
+            let finished = match self.screen {
+                Screen::Technique => true,
+                Screen::Changes => self.changes.at_list(),
+                _ => false,
+            };
+            if self.singplay.return_here && finished {
+                self.singplay.return_here = false;
+                self.screen = Screen::SingPlay;
+            }
             self.sidebar(ui);
             let p = pal();
             let screen = self.screen;
             if screen == Screen::Piano {
                 self.screen_piano(ui);
+            } else if screen == Screen::SingPlay {
+                self.screen_singplay(ui);
             } else if screen == Screen::Changes {
                 self.screen_changes(ui);
             } else if screen == Screen::Ear {
@@ -1209,7 +1440,7 @@ impl eframe::App for App {
                     Screen::Settings => self.screen_settings(ui),
                     Screen::Exam => self.screen_exam(ui),
                     Screen::Progress => self.screen_progress(ui),
-                    Screen::Piano | Screen::Changes | Screen::Ear | Screen::Improv => {}
+                    Screen::Piano | Screen::Changes | Screen::Ear | Screen::Improv | Screen::SingPlay => {}
                 });
             }
         }

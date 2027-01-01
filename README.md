@@ -12,6 +12,7 @@ A macOS app for adult beginners to learn piano together with music theory, writt
 - **Feedback:** after a melody you get notes, timing and dynamics scores. Velocity is used when a MIDI keyboard is connected.
 - **Sound and input:** built-in synth or an optional sampled piano, and USB MIDI keyboard input, including the sustain pedal.
 - **Daily reminder:** a 9 PM notification with today's 15-minute plan.
+- **iPhone reminders (optional):** the same daily nudge on your iPhone, through Apple Reminders and iCloud.
 
 ### Finger numbers
 Songs and exercises can show which finger to use, on the keys and in the waterfall. 1 is the thumb and 5 the little finger. The **FINGERS** button turns them on and off.
@@ -34,8 +35,28 @@ Looping backings (a 12-bar blues, the I-V-vi-IV loop in C and G, a minor loop an
 ### Sing-along
 Play chords under a song while you sing, with a count-in, several left-hand patterns, the melody on the staff where the app has one, sargam or letter names, and an optional microphone pitch meter. The app ships no lyrics: you can paste in your own, and they stay on your Mac.
 
+### Sing & Play
+The short route to accompanying your own singing: chords by shape and name, with no written music. Ten stages run from one chord and a hum to performing a whole song, each ending in a check of chords and timing only (singing is never marked). Any sing-along song can be moved up or down six semitones, and the choice is remembered. "What can I play now" sorts the songs by the chords you still need. "Make this my daily plan" (off by default) points Today's plan and the reminders at your next step.
+
 ### Bill Hilton course companion
 The Course screen has a tab that links to the videos of Bill Hilton's free beginner piano course on [YouTube](https://www.youtube.com/@BillHilton) and adds practice exercises for them. The videos are Bill Hilton's. The exercises are Tonic's own, written from the video titles, and do not reproduce what the videos teach. Tonic is not affiliated with or endorsed by Bill Hilton.
+
+## iPhone reminders
+Off by default. To set it up:
+
+1. Sign in to the same Apple Account on the Mac and the iPhone, and switch **Reminders** on in iCloud on both.
+2. In Tonic choose **Settings → iPhone reminders → ON** and allow access to Reminders when macOS asks.
+3. On the iPhone, keep notifications on for the Reminders app. A list called **Tonic** appears once iCloud has synced.
+
+Tonic keeps a reminder for each of the next seven days at your reminder time, and ticks today's off when you reach your daily goal. While this is working, the Reminders alert replaces Tonic's own 9 PM notification on the Mac, so check that Reminders notifications are on there too.
+
+Limits:
+- Tonic writes reminders while it runs: when you open it, finish a lesson, reach your goal or change these settings, and from the background run at your reminder time. If the Mac is off or asleep for more than a week and you do not open Tonic, the reminders run out.
+- Tonic cannot tell whether iCloud has synced or whether the phone showed an alert.
+- Practice is measured on the Mac. A reminder for a day you have not yet practised alerts even if the Mac has not synced since.
+- After rebuilding the app, macOS may ask for Reminders permission again.
+
+Privacy: the reminders (their title, time and the name of what to learn) are stored in your own iCloud account and nowhere else. Tonic only creates and changes its own reminders in its own list; to find that list again it looks at list names, and inside lists called Tonic. Turning the setting off removes its unfinished reminders, and the list too if Tonic made it and nothing is left in it.
 
 ## Build
 Requires Rust (rustup) on macOS 13+.

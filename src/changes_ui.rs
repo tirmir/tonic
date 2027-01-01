@@ -72,6 +72,11 @@ impl ChangesState {
         !matches!(self.run, Run::Idle)
     }
 
+    /// On the list of sets, not inside one.
+    pub fn at_list(&self) -> bool {
+        self.set.is_empty()
+    }
+
     fn start(&mut self, audio: &Audio) {
         self.result = None;
         self.feedback = None;
