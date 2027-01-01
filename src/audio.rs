@@ -3,6 +3,7 @@
 use crate::sampler::{self, SampleSet};
 use crate::score::Onset;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU8, Ordering};
 use std::sync::{mpsc, Arc};
 
@@ -58,17 +59,9 @@ pub struct Shared {
     sampler_zones: AtomicU32,
 }
 
-pub struct Audio {
-    tx: mpsc::Sender<Cmd>,
-    shared: Arc<Shared>,
-    _stream: Option<cpal::Stream>,
-    pub ok: bool,
-}
-
-impl Audio {
-    pub fn new() -> Audio {
-        let (tx, rx) = mpsc::channel();
-        let shared = Arc::new(Shared {
+impl Shared {
+    fn new() -> Shared {
+        Shared {
             seq_index: AtomicI32::new(-1),
             seq_active: AtomicBool::new(false),
             metro_count: AtomicU32::new(0),
@@ -79,7 +72,21 @@ impl Audio {
             sampler_total: AtomicU32::new(0),
             sampler_layers: AtomicU32::new(0),
             sampler_zones: AtomicU32::new(0),
-        });
+        }
+    }
+}
+
+pub struct Audio {
+    tx: mpsc::Sender<Cmd>,
+    shared: Arc<Shared>,
+    _stream: Option<cpal::Stream>,
+    pub ok: bool,
+}
+
+impl Audio {
+    pub fn new() -> Audio {
+        let (tx, rx) = mpsc::channel();
+        let shared = Arc::new(Shared::new());
         let stream = Self::start_stream(rx, shared.clone());
         let ok = stream.is_some();
         Audio { tx, shared, _stream: stream, ok }
@@ -151,7 +158,7 @@ impl Audio {
         let stream = device
             .build_output_stream(
                 config,
-                move |data: &mut [f32], _| engine.render(data, channels),
+                move |data: &mut [f32], _| engine.render_guarded(data, channels),
                 |e| eprintln!("Tonic audio error: {e}"),
                 None,
             )
@@ -404,6 +411,8 @@ impl Voice {
 }
 
 const MAX_SVOICES: usize = 24;
+/// Source frames over which the end of a recording is faded, so that it does not click.
+const END_FADE_FRAMES: f64 = 256.0;
 
 /// One playing sample, resampled on the fly (linear interpolation).
 struct SVoice {
@@ -458,6 +467,11 @@ impl SVoice {
     #[inline]
     fn sample(&mut self) -> (f32, f32) {
         let i = self.pos as usize;
+        // a voice is only removed at the end of the block, so it may be asked for more
+        if i >= self.frames {
+            return (0.0, 0.0);
+        }
+        let end = ((self.frames as f64 - self.pos) / END_FADE_FRAMES).min(1.0) as f32;
         let f = (self.pos - i as f64) as f32;
         let j = (i + 1).min(self.frames - 1);
         let d = &self.data;
@@ -469,7 +483,7 @@ impl SVoice {
             self.rel *= self.rel_decay;
         }
         self.age += 1;
-        let g = self.gain * self.att * self.rel * (1.0 / 32768.0);
+        let g = self.gain * self.att * self.rel * end * (1.0 / 32768.0);
         (l * g, r * g)
     }
 
@@ -777,6 +791,28 @@ impl Engine {
         }
     }
 
+    /// `render`, but a panic gives a silent block instead of aborting the app (it cannot unwind
+    /// through CoreAudio).
+    fn render_guarded(&mut self, out: &mut [f32], channels: usize) {
+        if catch_unwind(AssertUnwindSafe(|| self.render(out, channels))).is_err() {
+            out.fill(0.0);
+            self.reset_sound();
+            eprintln!("Tonic: audio engine panicked; all sound stopped");
+        }
+    }
+
+    /// Drop everything that is sounding or scheduled, so that a bad state is not rendered again.
+    fn reset_sound(&mut self) {
+        self.voices.clear();
+        self.svoices.clear();
+        self.clicks.clear();
+        self.seq = None;
+        self.metro = None;
+        self.shared.seq_active.store(false, Ordering::Relaxed);
+        self.shared.seq_index.store(-1, Ordering::Relaxed);
+        self.shared.metro_on.store(false, Ordering::Relaxed);
+    }
+
     fn render(&mut self, out: &mut [f32], channels: usize) {
         while let Ok(c) = self.rx.try_recv() {
             self.handle(c);
@@ -837,5 +873,94 @@ mod tests {
         let ev = merge_backing(&pending, 40, &new);
         let got: Vec<(u64, String)> = ev.iter().map(|(t, a)| (*t, format!("{a:?}"))).collect();
         assert_eq!(got, [(40, "On(60, 0.7)".to_string()), (50, "Off(48)".into()), (70, "Off(60)".into()), (90, "Off(55)".into())]);
+    }
+
+    /// A sampled engine holding one recording of middle C, `frames` long.
+    fn sampled_engine(frames: usize) -> (mpsc::Sender<Cmd>, Engine) {
+        let (tx, rx) = mpsc::channel();
+        let data: Vec<i16> = (0..frames * 2).map(|i| if i % 4 < 2 { 12000 } else { -12000 }).collect();
+        let zone = sampler::Zone { midi: 60, layer: 1, sr: 48000, data: Arc::new(data) };
+        tx.send(Cmd::SetSamples(Arc::new(SampleSet { zones: vec![zone], layers: vec![1] }))).unwrap();
+        tx.send(Cmd::Sampled(true)).unwrap();
+        (tx, Engine::new(48000.0, rx, Arc::new(Shared::new())))
+    }
+
+    /// Render stereo blocks of 512 frames until well past `frames`, checking every value.
+    fn render_past(engine: &mut Engine, frames: usize) -> f32 {
+        let mut peak = 0.0f32;
+        for _ in 0..frames / 512 + 3 {
+            let mut out = [f32::NAN; 1024];
+            engine.render(&mut out, 2);
+            assert!(out.iter().all(|x| x.is_finite()));
+            peak = out.iter().fold(peak, |p, x| p.max(x.abs()));
+        }
+        peak
+    }
+
+    fn play_to_the_end(frames: usize, midi: u8, pedal: bool) {
+        let (tx, mut engine) = sampled_engine(frames);
+        tx.send(Cmd::Sustain(pedal)).unwrap();
+        tx.send(Cmd::On(midi, 0.8)).unwrap();
+        if pedal {
+            tx.send(Cmd::Off(midi)).unwrap();
+        }
+        let peak = render_past(&mut engine, frames);
+        // a very short recording is all fade
+        assert!(frames < 256 || peak > 0.01, "the note should be heard, peak {peak}");
+        assert!(engine.svoices.is_empty(), "the finished voice should be removed");
+    }
+
+    #[test]
+    fn held_sample_ends_mid_block() {
+        play_to_the_end(700, 60, false);
+    }
+
+    #[test]
+    fn pedalled_sample_ends_mid_block() {
+        play_to_the_end(700, 60, true);
+    }
+
+    #[test]
+    fn pitched_up_sample_ends_mid_block() {
+        play_to_the_end(1500, 67, false);
+        play_to_the_end(1500, 84, false);
+    }
+
+    #[test]
+    fn one_frame_and_empty_samples_do_not_panic() {
+        play_to_the_end(1, 60, false);
+        play_to_the_end(0, 60, false);
+    }
+
+    #[test]
+    fn sample_lengths_around_a_block() {
+        for frames in [2, 511, 512, 513, 1025] {
+            play_to_the_end(frames, 60, false);
+        }
+    }
+
+    #[test]
+    fn a_panic_while_rendering_is_silenced_and_recovered_from() {
+        let (tx, mut engine) = sampled_engine(4000);
+        tx.send(Cmd::On(60, 0.8)).unwrap();
+        tx.send(Cmd::Seq(vec![(1.0, Action::End)])).unwrap();
+        tx.send(Cmd::MetroStart(0.5, 4)).unwrap();
+        let mut out = [0.0f32; 1024];
+        engine.render_guarded(&mut out, 2);
+
+        // a voice claiming more frames than it has data panics part of the way through a block
+        engine.svoices[0].data = Arc::new(vec![1000; 200]);
+        out = [0.5; 1024];
+        engine.render_guarded(&mut out, 2);
+        assert!(out.iter().all(|&x| x == 0.0));
+        assert!(engine.voices.is_empty() && engine.svoices.is_empty() && engine.clicks.is_empty());
+        assert!(engine.seq.is_none() && engine.metro.is_none());
+        assert!(!engine.shared.seq_active.load(Ordering::Relaxed));
+        assert!(!engine.shared.metro_on.load(Ordering::Relaxed));
+        assert_eq!(engine.shared.seq_index.load(Ordering::Relaxed), -1);
+
+        tx.send(Cmd::On(60, 0.8)).unwrap();
+        engine.render_guarded(&mut out, 2);
+        assert!(out.iter().any(|&x| x.abs() > 0.01), "later notes should still play");
     }
 }
